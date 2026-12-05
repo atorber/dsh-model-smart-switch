@@ -1,0 +1,51 @@
+{
+  "name": "dsh-model-smart-switch",
+  "version": "0.11.0",
+  "description": "模型智能切换：当前选中的模型请求失败时，按配置顺序自动切换到备选模型（可配置多个）并继续生成。",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": "^0.2.3-alpha.3"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.2.3-alpha.3",
+    "@deepseek-ai/schemastery": ">=3.19.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "model-fallback",
+    "failover"
+  ]
+}

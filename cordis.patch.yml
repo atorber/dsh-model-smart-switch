@@ -1,0 +1,14 @@
+## 模型智能切换：备选模型按顺序尝试。可在 DSH「插件」页的配置面板中修改。
+- insert:
+    - id: dsh-model-smart-switch
+      name: dsh-model-smart-switch
+      config:
+        fallbacks:
+          - provider: qianfan
+            model: deepseek-v4.1-flash-1017
+          - provider: qianfan02
+            model: deepseek-v4.1-flash-1017
+          - provider: qianfan
+            model: glm-5.4
+        resetOnSuccess: true
+        includeSubagents: false

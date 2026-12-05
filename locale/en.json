@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model smart switch",
+    "description": "Switches to configured fallback models, in order, when the selected model's request fails, then continues the turn."
+  }
+}
