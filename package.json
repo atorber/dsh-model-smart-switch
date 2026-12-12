@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-smart-switch",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "模型智能切换：当前选中的模型请求失败时，按配置顺序自动切换到备选模型（可配置多个）并继续生成。",
   "type": "module",
   "main": "index.js",
@@ -20,11 +20,7 @@
     "icon.svg",
     "README.md"
   ],
-  "engines": {
-    "dsh": "^0.2.3-alpha.3"
-  },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": ">=0.2.3-alpha.3",
     "@deepseek-ai/schemastery": ">=3.19.0"
   },
   "dsh": {
