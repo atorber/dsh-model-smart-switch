@@ -13,10 +13,25 @@
  * 内置 `llm-retry` 负责同一模型的重试（限流/超时/服务端错误等会先重试若干次），
  * 本插件只在其放弃之后接管，因此两者天然互补。
  */
-import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
+import { randomUUID } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+
+/**
+ * 构造与 DSH 消息结构一致的不可变用户消息：
+ * 新 UUID 作为 id、role 为 user，并深度冻结克隆结果。
+ * 本地实现，避免插件静态导入 @deepseek-ai/dsh-llm 而被迫声明 DSH 版本要求。
+ */
+function deepFreeze(value) {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value
+  for (const key of Reflect.ownKeys(value)) deepFreeze(value[key])
+  return Object.freeze(value)
+}
+
+function createUserMessage(input) {
+  return deepFreeze(structuredClone({ ...input, role: 'user', id: randomUUID() }))
+}
 
 export const name = 'model-smart-switch'
 
@@ -122,9 +137,8 @@ function shouldSwitch(codes, code) {
   return codeMatches(codes.triggerCodes, code)
 }
 
-/** 从 turn 级错误中提取 LLM 失败信息；非 LLM 错误返回 undefined。 */
+/** 从 turn 级错误中按结构提取 LLM 失败信息；非 LLM 错误返回 undefined。 */
 function failureOf(error) {
-  if (error instanceof LlmError) return error.failure
   if (error !== null && typeof error === 'object') {
     const failure = error.failure
     if (failure !== null && typeof failure === 'object' && typeof failure.code === 'string') return failure
