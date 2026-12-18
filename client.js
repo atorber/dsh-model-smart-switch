@@ -77,6 +77,8 @@ window.__ModuleLoader__.load({
       resetOnSuccessHint: '关闭时保持当前备选模型，直到你手动切回。',
       includeSubagents: '对子代理也启用切换',
       includeSubagentsHint: '开启后，子代理（subagent）的模型失败也会走备选列表。',
+      rateLimitOnly: '只在限流 / 服务不可用时切换',
+      rateLimitOnlyHint: '开启时，凭据失效、模型不存在、上下文超限等失败直接报错，不换模型；关闭后任何失败码都会尝试备选。',
       usageTitle: '最近一分钟调用量',
       usageHint: '数据来自本机 DSH 进程内所有模型请求的 usage 计数，每 2 秒刷新一次。',
       usageTpm: 'TPM（令牌/分钟）',
@@ -145,6 +147,8 @@ window.__ModuleLoader__.load({
       resetOnSuccessHint: 'When off, the fallback model stays until you switch back manually.',
       includeSubagents: 'Also switch for subagents',
       includeSubagentsHint: 'When on, failed subagent requests walk the same fallback list.',
+      rateLimitOnly: 'Only switch on rate limits and outages',
+      rateLimitOnlyHint: 'When on, credential, missing-model and context-limit failures surface as errors instead of switching; when off, any failure code tries a fallback.',
       usageTitle: 'Last-minute usage',
       usageHint: 'Counted from this DSH host’s model requests (usage chunks), refreshed every 2 seconds.',
       usageTpm: 'TPM (tokens/min)',
@@ -226,6 +230,9 @@ window.__ModuleLoader__.load({
       if (!sameRows(nextRows, toWritable(base.rows))) {
         ops.push({ op: 'set', path: ['fallbacks'], value: nextRows })
       }
+      if (current.mode !== base.mode) {
+        ops.push({ op: 'set', path: ['mode'], value: current.mode })
+      }
       if (current.resetOnSuccess !== base.resetOnSuccess) {
         ops.push({ op: 'set', path: ['resetOnSuccess'], value: current.resetOnSuccess })
       }
@@ -239,7 +246,7 @@ window.__ModuleLoader__.load({
     function restoreOps(user) {
       const source = user !== null && typeof user === 'object' ? user : {}
       const ops = []
-      for (const field of ['fallbacks', 'resetOnSuccess', 'includeSubagents']) {
+      for (const field of ['fallbacks', 'mode', 'resetOnSuccess', 'includeSubagents']) {
         if (Object.prototype.hasOwnProperty.call(source, field)) ops.push({ op: 'unset', path: [field] })
       }
       return ops
@@ -250,6 +257,7 @@ window.__ModuleLoader__.load({
       const value = snapshot.value ?? {}
       return {
         rows: readList(value),
+        mode: value.mode === 'all' ? 'all' : 'rate-limit',
         resetOnSuccess: value.resetOnSuccess === false ? false : true,
         includeSubagents: value.includeSubagents === true,
       }
@@ -851,6 +859,13 @@ window.__ModuleLoader__.load({
             })),
           }, t('add'))),
         h('div', { style: S.card },
+          h(Toggle, {
+            label: t('rateLimitOnly'),
+            hint: t('rateLimitOnlyHint'),
+            checked: current.mode !== 'all',
+            disabled: !editable,
+            onChange: (checked) => edit((state) => ({ ...state, mode: checked ? 'rate-limit' : 'all' })),
+          }),
           h(Toggle, {
             label: t('resetOnSuccess'),
             hint: t('resetOnSuccessHint'),

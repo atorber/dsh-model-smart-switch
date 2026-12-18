@@ -1,13 +1,17 @@
 /**
  * 模型智能切换（dsh-model-smart-switch）
  *
- * 当前选中的模型请求失败时，按配置顺序自动切换到备选模型（可配置多个）并继续生成。
+ * 当前选中的模型请求失败时，自动切换到备选模型（可配置多个）并继续生成。
  *
  * 机制（全部基于 DSH 公开扩展点，不修改内核）：
  * 1. 监听 `agent/error`（一个 turn 以失败结束）并识别 LLM 失败码；
- * 2. 从 `fallbacks` 中选出下一个尚未尝试的备选路由，调用 `agent.model.select()`
+ * 2. 默认只对「限流 / 配额 / 服务不可用」类失败生效（凭据、模型不存在、上下文超限等
+ *    换模型也救不了的失败不触发）；失败码可用 `triggerCodes` / `ignoreCodes` 调整；
+ * 3. 限流且提供方要求的等待时间很短时，先原地等待再重试同一模型；否则从 `fallbacks`
+ *    中按「不同提供方优先 → 不在冷却期 → 实测更快 / TPM 更低 → 配置顺序」打分选出
+ *    下一个备选，调用 `agent.model.select()`
  *    记录切换（持久化为 `model/selection`，下一步生效；DSH 会自动插入“模型已切换”提示）；
- * 3. 等 agent 空闲后，投递一条空内容、`source.kind === 'retry'` 的消息唤醒 agent，
+ * 4. 等 agent 空闲后，投递一条空内容、`source.kind === 'retry'` 的消息唤醒 agent，
  *    让下一个 turn 用备选模型继续——与内置“继续生成”走同一条路径。
  *
  * 内置 `llm-retry` 负责同一模型的重试（限流/超时/服务端错误等会先重试若干次），
@@ -98,6 +102,30 @@ export const DEFAULT_IGNORE_CODES = Object.freeze([
   'CLIENT_UPGRADE_REQUIRED',
 ])
 
+/**
+ * 「限流/可用性」预设：默认只对这些失败码触发切换。
+ * 凭据失效、模型不存在、上下文超限这类失败换模型也救不了，不在预设里。
+ * `HTTP_5*` 覆盖所有 5xx；`HTTP_429` 是没有归一成 RATE_LIMIT 的限流。
+ */
+export const RATE_LIMIT_CODES = Object.freeze([
+  'RATE_LIMIT',
+  'QUOTA',
+  'ACCOUNT_QUOTA',
+  'SERVER',
+  'TIMEOUT',
+  'TRANSPORT',
+  'STREAM_CLOSED',
+  'EMPTY_RESPONSE',
+  'HTTP_429',
+  'HTTP_5*',
+])
+
+/** 生成速度读数多久以内算新鲜（毫秒）；超过就不参与选路打分。 */
+export const SPEED_FRESH_MS = 180_000
+
+/** 会话开关 POST 的请求体上限（字节）。 */
+export const MAX_FLAGS_BODY = 4096
+
 const fallbackSchema = z.object({
   provider: z.string().required().description('备选模型的提供方 ID，例如 qianfan'),
   model: z.string().required().description('备选模型 ID，例如 deepseek-v4.1-flash-1017'),
@@ -110,11 +138,31 @@ export const Config = z.object({
     .volatile()
     .default([]),
   triggerCodes: z.array(z.string())
-    .description('触发切换的失败码；* 表示全部失败码，HTTP_* 表示所有 HTTP 状态码')
+    .description('触发切换的失败码；留空或只填 * 时按「触发范围」取值。支持精确值与前缀通配（如 HTTP_*、HTTP_5*）')
     .default(['*']),
   ignoreCodes: z.array(z.string())
     .description('永不触发切换的失败码（优先级高于 triggerCodes）')
     .default([...DEFAULT_IGNORE_CODES]),
+  mode: z.union([z.const('rate-limit'), z.const('all')])
+    .description('触发范围：rate-limit=仅限流/配额/服务不可用类失败；all=任何失败码（triggerCodes 填了具体错误码时以填写值为准）')
+    .volatile()
+    .default('rate-limit'),
+  cooldownMs: z.number().min(0)
+    .description('限流（RATE_LIMIT / HTTP_429）后该提供方的冷却时长（毫秒）：冷却期内跳过同提供方的备选，也不切回主模型')
+    .volatile()
+    .default(60_000),
+  quotaCooldownMs: z.number().min(0)
+    .description('配额耗尽（QUOTA / ACCOUNT_QUOTA）后该提供方的冷却时长（毫秒）')
+    .volatile()
+    .default(15 * 60_000),
+  shortRetryAfterMs: z.number().min(0)
+    .description('限流且提供方要求的等待时间不超过该值（毫秒）时，先原地等待再重试同一模型，而不是立刻换模型')
+    .volatile()
+    .default(5_000),
+  maxWaitRetries: z.number().min(0)
+    .description('每条切换链最多原地等待重试的次数（0 表示关闭原地等待）')
+    .volatile()
+    .default(1),
   resetOnSuccess: z.boolean()
     .description('备选模型成功回复后，是否在 agent 空闲时切回原来的模型')
     .volatile()
@@ -125,16 +173,120 @@ export const Config = z.object({
     .default(false),
 })
 
-/** 列表匹配：精确匹配、通配 * 或 HTTP_* 前缀。 */
+/** 列表匹配：`*` 全部、精确匹配，或以 `*` 结尾的前缀匹配（如 `HTTP_*`、`HTTP_5*`）。 */
 function codeMatches(list, code) {
-  return list.includes('*') || list.includes(code)
-    || (list.includes('HTTP_*') && typeof code === 'string' && code.startsWith('HTTP_'))
+  if (typeof code !== 'string' || code.length === 0 || !Array.isArray(list)) return false
+  return list.some((entry) => typeof entry === 'string' && (
+    entry === '*'
+    || entry === code
+    || (entry.endsWith('*') && entry.length > 1 && code.startsWith(entry.slice(0, -1)))
+  ))
 }
 
 function shouldSwitch(codes, code) {
   if (typeof code !== 'string' || code.length === 0) return false
   if (codeMatches(codes.ignoreCodes, code)) return false
   return codeMatches(codes.triggerCodes, code)
+}
+
+/**
+ * 实际生效的触发失败码：`triggerCodes` 填了具体错误码时以填写值为准；
+ * 留空或保持 `*` 时按触发范围取值（all=任何失败码，否则用限流/可用性预设）。
+ */
+export function effectiveTriggerCodes(triggerCodes, mode) {
+  const list = Array.isArray(triggerCodes)
+    ? triggerCodes.filter((code) => typeof code === 'string' && code.length > 0)
+    : []
+  const explicit = list.length > 0 && !(list.length === 1 && list[0] === '*')
+  if (explicit) return list
+  return mode === 'all' ? ['*'] : [...RATE_LIMIT_CODES]
+}
+
+/** 是否属于「被限流」：归一化的 RATE_LIMIT，或没有归一化的 HTTP_429。 */
+export function isRateLimitCode(code) {
+  return code === 'RATE_LIMIT' || code === 'HTTP_429'
+}
+
+/** 提供方要求的重试等待时间（毫秒）；没有或非法时返回 0。 */
+export function retryAfterOf(failure) {
+  const value = failure?.providerRetryAfterMs
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/** 这次失败要让提供方冷却多久（毫秒）；不需要冷却返回 0。 */
+export function cooldownFor(failure, policy) {
+  const code = failure?.code
+  const retryAfter = retryAfterOf(failure)
+  if (isRateLimitCode(code)) return Math.max(retryAfter, policy?.cooldownMs ?? 0)
+  if (code === 'QUOTA' || code === 'ACCOUNT_QUOTA') return Math.max(retryAfter, policy?.quotaCooldownMs ?? 0)
+  return 0
+}
+
+function nonNegative(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+/**
+ * 给候选备选打分并排序。优先级：
+ * 1. 冷却期内的提供方排到最后（全部都在冷却期时，取最早到期的那个）；
+ * 2. 本条切换链里没失败过的提供方 > 失败过但不是当前提供方 > 当前提供方；
+ * 3. 实测生成速度（tokens/秒，新鲜读数）越高越好；
+ * 4. 最近 60 秒 TPM 越低越好；
+ * 5. 配置顺序兜底。
+ *
+ * @param candidates - `{ fallback, index }` 列表（index 为配置顺序）
+ * @param context - 选路上下文（缺省值用于纯函数测试）
+ */
+export function rankCandidates(candidates, context = {}) {
+  const {
+    failedProviders = new Set(),
+    currentProvider,
+    cooldowns = new Map(),
+    speed = new Map(),
+    recentTokens = new Map(),
+    now = Date.now(),
+    speedFreshMs = SPEED_FRESH_MS,
+  } = context
+  const scored = (Array.isArray(candidates) ? candidates : []).map((candidate) => {
+    const { fallback, index } = candidate
+    const key = routeOf(fallback)
+    const reasons = []
+    let score = 0
+    if (!failedProviders.has(fallback.provider)) {
+      score += 1000
+      reasons.push('fresh-provider')
+    } else if (fallback.provider !== currentProvider) {
+      score += 500
+      reasons.push('other-provider')
+    } else {
+      reasons.push('same-provider')
+    }
+    const cooldown = cooldowns.get(fallback.provider)
+    const cooling = cooldown !== undefined && cooldown.until > now
+    if (cooling) reasons.push(`cooldown:${Math.ceil((cooldown.until - now) / 1000)}s`)
+    const reading = speed.get(key)
+    if (reading !== undefined && typeof reading.ts === 'number' && now - reading.ts <= speedFreshMs
+      && reading.genMs > 0 && reading.generated > 0) {
+      const throughput = reading.generated / (reading.genMs / 1000)
+      score += Math.min(300, throughput)
+      reasons.push(`speed:${throughput.toFixed(1)}t/s`)
+    }
+    const tokens = recentTokens.get(key) ?? 0
+    if (tokens > 0) {
+      score -= Math.min(200, tokens / 1000)
+      reasons.push(`tpm:${Math.round(tokens / 1000)}k`)
+    }
+    return { fallback, index, key, score, cooling, cooldownUntil: cooling ? cooldown.until : 0, reasons }
+  })
+  const ready = scored.filter((entry) => !entry.cooling)
+  const pool = ready.length > 0 ? ready : scored
+  const allCooling = ready.length === 0
+  pool.sort((left, right) => {
+    if (allCooling && left.cooldownUntil !== right.cooldownUntil) return left.cooldownUntil - right.cooldownUntil
+    if (left.score !== right.score) return right.score - left.score
+    return left.index - right.index
+  })
+  return pool
 }
 
 /** 从 turn 级错误中按结构提取 LLM 失败信息；非 LLM 错误返回 undefined。 */
@@ -393,6 +545,27 @@ function hasPendingInput(agent) {
 }
 
 /**
+ * 只放行同源请求：浏览器发起的跨站请求会带 `Sec-Fetch-Site: cross-site|same-site`，
+ * 或带一个与 Host 不一致的 `Origin`；两者都拒绝。两个头都没有的请求（本机工具、
+ * 浏览器直接打开的 GET）保持放行。请求头键名按小写读取（Node 已归一化）。
+ */
+export function isSameOriginRequest(headers) {
+  const header = (name) => {
+    const value = headers?.[name]
+    return typeof value === 'string' && value.length > 0 ? value : undefined
+  }
+  const site = header('sec-fetch-site')
+  if (site !== undefined) return site === 'same-origin' || site === 'none'
+  const origin = header('origin')
+  if (origin === undefined) return true
+  try {
+    return new URL(origin).host === header('host')
+  } catch {
+    return false
+  }
+}
+
+/**
  * @param ctx - cordis 上下文
  * @param rawConfig - 插件配置（经 Config 校验）
  */
@@ -410,13 +583,31 @@ export function apply(ctx, rawConfig) {
     includeSubagents: live(config.includeSubagents) ?? false,
   })
   const codes = () => ({
-    triggerCodes: live(config.triggerCodes) ?? ['*'],
+    triggerCodes: effectiveTriggerCodes(live(config.triggerCodes), live(config.mode)),
     ignoreCodes: live(config.ignoreCodes) ?? [...DEFAULT_IGNORE_CODES],
+  })
+  /** 限流/配额相关的等待与冷却策略（每次现场读取，非法值回落到默认）。 */
+  const policy = () => ({
+    cooldownMs: nonNegative(live(config.cooldownMs), 60_000),
+    quotaCooldownMs: nonNegative(live(config.quotaCooldownMs), 15 * 60_000),
+    shortRetryAfterMs: nonNegative(live(config.shortRetryAfterMs), 5_000),
+    maxWaitRetries: Math.floor(nonNegative(live(config.maxWaitRetries), 1)),
   })
   const log = ctx.logger
   let disposed = false
+  /** 原地等待用的定时器；插件释放时一并清掉。 */
+  const timers = new Set()
+  const wait = (ms) => new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer)
+      resolve()
+    }, ms)
+    timers.add(timer)
+  })
   ctx.effect(() => () => {
     disposed = true
+    for (const timer of timers) clearTimeout(timer)
+    timers.clear()
   })
 
   // ---------------------------------------------------------------- 会话级开关
@@ -447,6 +638,18 @@ export function apply(ctx, rawConfig) {
   }
 
   /** 会话开关的 HTTP 读写路由：GET 返回关闭集合，POST { sessionId, off } 写入。 */
+  /** 匿名路由的同源守卫：拒绝浏览器发起的跨站请求（CSRF）。 */
+  const refuseCrossSite = (request, response) => {
+    if (isSameOriginRequest(request.headers)) return false
+    const target = String(request.url ?? '').slice(0, 120).replace(/[\r\n]/g, ' ')
+    log.warn(`[模型智能切换] 拒绝跨站请求：${request.method ?? ''} ${target}`)
+    response.statusCode = 403
+    response.setHeader('content-type', 'application/json; charset=utf-8')
+    response.setHeader('cache-control', 'no-store')
+    response.end(JSON.stringify({ error: 'cross-site request refused' }))
+    return true
+  }
+
   const flagsRoute = () => ({
     kind: 'exact',
     path: SESSION_FLAGS_PATH_ROUTE,
@@ -458,14 +661,43 @@ export function apply(ctx, rawConfig) {
         response.setHeader('cache-control', 'no-store')
         response.end(JSON.stringify(body))
       }
+      if (refuseCrossSite(request, response)) return
       if (request.method === 'GET' || request.method === 'HEAD') {
         reply(200, { off: [...sessionFlags.off] })
         return
       }
       if (request.method === 'POST') {
+        const contentType = typeof request.headers?.['content-type'] === 'string'
+          ? request.headers['content-type']
+          : ''
+        if (!/^application\/json\b/i.test(contentType)) {
+          reply(415, { error: 'content-type must be application/json' })
+          return
+        }
         let raw = ''
-        request.on('data', (chunk) => { raw += chunk })
+        let size = 0
+        let aborted = false
+        request.on('error', () => { aborted = true })
+        request.on('data', (chunk) => {
+          if (aborted) return
+          size += typeof chunk === 'string' ? Buffer.byteLength(chunk) : (chunk?.length ?? 0)
+          if (size > MAX_FLAGS_BODY) {
+            // 超出上限直接拒绝并断开，避免无上限地累积请求体
+            aborted = true
+            raw = ''
+            response.statusCode = 413
+            response.setHeader('content-type', 'application/json; charset=utf-8')
+            response.setHeader('cache-control', 'no-store')
+            response.setHeader('connection', 'close')
+            response.end(JSON.stringify({ error: 'body too large' }), () => {
+              if (typeof request.destroy === 'function') request.destroy()
+            })
+            return
+          }
+          raw += chunk
+        })
         request.on('end', () => {
+          if (aborted) return
           try {
             const body = JSON.parse(raw || '{}')
             const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
@@ -515,6 +747,7 @@ export function apply(ctx, rawConfig) {
     path: USAGE_PATH,
     auth: 'anonymous',
     handler: (request, response) => {
+      if (refuseCrossSite(request, response)) return
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         response.statusCode = 405
         response.setHeader('allow', 'GET, HEAD')
@@ -541,6 +774,7 @@ export function apply(ctx, rawConfig) {
     path: MODELS_PATH,
     auth: 'anonymous',
     handler: async (request, response) => {
+      if (refuseCrossSite(request, response)) return
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         response.statusCode = 405
         response.setHeader('allow', 'GET, HEAD')
@@ -581,6 +815,8 @@ export function apply(ctx, rawConfig) {
   const agents = new WeakMap()
   /** 当前不在模型目录中的备选路由 */
   const unavailable = new Set()
+  /** 提供方 → 冷却信息（限流/配额），冷却期内跳过该提供方的备选，也不切回主模型 */
+  const cooldowns = new Map()
 
   /** 刷新备选路由在模型目录中的可用性（目录可能晚于插件激活才就绪）。 */
   const refreshCatalog = async () => {
@@ -616,41 +852,96 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /** 按路由汇总最近 60 秒的 token 量（TPM 口径），选路时避开当前最繁忙的路由。 */
+  const recentTokens = (now) => {
+    const totals = new Map()
+    const since = now - USAGE_WINDOW_MS
+    for (const sample of samples) {
+      if (sample.ts < since) continue
+      const key = `${sample.provider}/${sample.model}`
+      totals.set(key, (totals.get(key) ?? 0) + sample.tokens)
+    }
+    return totals
+  }
+
+  /** 选出下一个备选：过滤掉已尝试 / 不可用 / 不允许的路由后按打分排序，返回首项。 */
   const pickNext = (agent, chain) => {
     const allowed = allowedRoutesFor(agent)
-    return fallbacks().find((fallback) => {
+    const candidates = []
+    fallbacks().forEach((fallback, index) => {
       const key = routeOf(fallback)
-      if (chain.tried.has(key) || unavailable.has(key)) return false
-      if (allowed === undefined) return true
-      return allowed.some((route) => route.provider === fallback.provider && route.model === fallback.model)
+      if (chain.tried.has(key) || unavailable.has(key)) return
+      if (allowed !== undefined
+        && !allowed.some((route) => route.provider === fallback.provider && route.model === fallback.model)) return
+      candidates.push({ fallback, index })
     })
+    if (candidates.length === 0) return undefined
+    const now = Date.now()
+    return rankCandidates(candidates, {
+      failedProviders: chain.failedProviders,
+      currentProvider: chain.failedRoute.provider,
+      cooldowns,
+      speed,
+      recentTokens: recentTokens(now),
+      now,
+    })[0]
   }
 
   /** agent 空闲后执行切换：记录新路由并唤醒 agent 用备选模型继续。 */
   const resume = (agent) => {
     const chain = chains.get(agent)
     if (disposed || chain === undefined || chain.next === undefined) return
-    const next = chain.next
-    chain.next = undefined
     if (agent.status !== 'idle') {
-      log.info(`[模型智能切换] ${agent.id} 已被新的输入唤醒，本次不切换到 ${routeOf(next)}。`)
+      log.info(`[模型智能切换] ${agent.id} 已被新的输入唤醒，本次不切换到 ${chain.next.key}。`)
+      chain.next = undefined
       return
     }
-    agent.model.select(toSelection(next))
-    const message = createUserMessage({
-      content: [],
-      source: {
-        kind: 'retry',
-        plugin: PLUGIN_ID,
-        reason: 'model-fallback',
-        from: routeOf(chain.failedRoute),
-        to: routeOf(next),
-        failureCode: chain.failureCode,
-      },
-    })
-    // 已有排队的输入时，把空唤醒消息并入同一步，避免多跑一个空 turn
-    if (hasPendingInput(agent)) agent.send(message, 'next-step', true)
-    else agent.followup(message)
+    // 先确认能读到排队输入，再动模型：反过来的话，一旦这里抛错就会留下“已切模型但没人唤醒”的会话
+    let pending = false
+    try {
+      pending = hasPendingInput(agent)
+    } catch (cause) {
+      log.warn(`[模型智能切换] 读取 ${agent.id} 的排队输入失败，按无排队处理：${String(cause)}`)
+    }
+    while (chain.next !== undefined) {
+      const next = chain.next
+      chain.next = undefined
+      let current
+      try { current = agent.model.current() } catch { current = undefined }
+      if (!sameRoute(current, next.fallback)) {
+        try {
+          agent.model.select(toSelection(next.fallback))
+          chain.selected.add(next.key)
+        } catch (cause) {
+          // 这个备选现在选不上（本链内跳过），立刻顺延到下一个
+          chain.tried.add(next.key)
+          log.warn(`[模型智能切换] 切换到 ${next.key} 失败：${String(cause)}，顺延到下一个备选。`)
+          chain.next = pickNext(agent, chain)
+          continue
+        }
+      }
+      const message = createUserMessage({
+        content: [],
+        source: {
+          kind: 'retry',
+          plugin: PLUGIN_ID,
+          reason: 'model-fallback',
+          from: routeOf(chain.failedRoute),
+          to: next.key,
+          failureCode: chain.failureCode,
+          pick: next.reasons.join(','),
+        },
+      })
+      try {
+        // 已有排队的输入时，把空唤醒消息并入同一步，避免多跑一个空 turn
+        if (pending) agent.send(message, 'next-step', true)
+        else agent.followup(message)
+      } catch (cause) {
+        log.warn(`[模型智能切换] 已切到 ${next.key}，但唤醒 ${agent.id} 失败：${String(cause)}`)
+      }
+      return
+    }
+    log.warn(`[模型智能切换] ${agent.id} 的备选模型都已选不上，保留原始错误。`)
   }
 
   ctx.on('agent/error', ({ agent, error }) => {
@@ -667,23 +958,74 @@ export function apply(ctx, rawConfig) {
     }
 
     const failed = failedRoute(agent)
+    const now = Date.now()
+    const limits = policy()
     let chain = chains.get(agent)
     if (chain === undefined) {
       const primary = agent.model.current()
       chain = {
         primary: primary ?? failed,
         tried: new Set([routeOf(failed)]),
+        failedProviders: new Set([failed.provider]),
+        selected: new Set(),
         failedRoute: failed,
         failureCode: failure.code,
         next: undefined,
         succeeded: false,
         exhausted: false,
+        waits: 0,
+        heldForCooldown: false,
       }
       chains.set(agent, chain)
     } else {
       chain.tried.add(routeOf(failed))
+      chain.failedProviders.add(failed.provider)
       chain.failedRoute = failed
       chain.failureCode = failure.code
+      // 续链意味着这一轮又失败了：之前备选产出的 assistant 消息不算“备选已成功”
+      chain.succeeded = false
+    }
+
+    // 限流/配额：记下提供方冷却（取更晚的到期时间），冷却期内不再选它的其它模型
+    const cooldownMs = cooldownFor(failure, limits)
+    if (cooldownMs > 0) {
+      const previous = cooldowns.get(failed.provider)
+      const until = now + cooldownMs
+      if (previous === undefined || previous.until < until) cooldowns.set(failed.provider, { until, code: failure.code })
+      log.info(`[模型智能切换] 提供方 ${failed.provider} 进入冷却 ${Math.ceil(cooldownMs / 1000)}s（${failure.code}）。`)
+    }
+
+    // 短暂限流：先原地等待再重试同一模型（仅当当前选中的就是刚失败的那个路由）
+    const retryAfter = retryAfterOf(failure)
+    if (isRateLimitCode(failure.code) && retryAfter > 0 && retryAfter <= limits.shortRetryAfterMs
+      && chain.waits < limits.maxWaitRetries && sameRoute(agent.model.current(), failed)) {
+      chain.waits += 1
+      const current = agent.model.current()
+      const same = {
+        provider: failed.provider,
+        model: failed.model,
+        ...(typeof current?.reasoningEffort === 'string' && current.reasoningEffort.length > 0
+          ? { reasoningEffort: current.reasoningEffort }
+          : {}),
+      }
+      chain.next = {
+        fallback: same,
+        index: -1,
+        key: routeOf(failed),
+        score: 0,
+        cooling: false,
+        cooldownUntil: 0,
+        reasons: [`wait:${retryAfter}ms`],
+      }
+      chain.exhausted = false
+      log.info(
+        `[模型智能切换] ${routeOf(failed)} 被限流，提供方要求等待 ${retryAfter}ms；`
+        + `先原地等待后重试同一模型（第 ${chain.waits} 次）。`,
+      )
+      void agent.whenIdle().then(() => wait(retryAfter)).then(() => resume(agent)).catch((cause) => {
+        log.warn(`[模型智能切换] 等待 agent 空闲失败：${String(cause)}`)
+      })
+      return
     }
 
     const next = pickNext(agent, chain)
@@ -699,14 +1041,26 @@ export function apply(ctx, rawConfig) {
     chain.exhausted = false
     log.info(
       `[模型智能切换] ${routeOf(failed)} 请求失败（${failure.code}），`
-      + `空闲后切换到 ${routeOf(next)} 继续。`,
+      + `空闲后切换到 ${next.key} 继续${next.cooling ? '（所有备选都在冷却期，取最早到期的）' : ''}。`
+      + `依据：${next.reasons.join('、') || '配置顺序'}。`,
     )
     void agent.whenIdle().then(() => resume(agent)).catch((cause) => {
       log.warn(`[模型智能切换] 等待 agent 空闲失败：${String(cause)}`)
     })
   })
 
+  /** 已告警过 always 重试模式的会话，避免每条重试事件都刷日志。 */
+  const alwaysRetryWarned = new WeakSet()
+
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'llm/retry' && event.data?.mode === 'always'
+      && session !== null && typeof session === 'object' && !alwaysRetryWarned.has(session)) {
+      alwaysRetryWarned.add(session)
+      log.warn(
+        `[模型智能切换] 会话 ${session.id ?? ''} 的提供方处于“始终重试”模式：`
+        + '本插件只在重试放弃后才接管，这种模式下可能一直等不到切换。',
+      )
+    }
     const agent = agents.get(session)
     if (agent === undefined) return
     const chain = chains.get(agent)
@@ -722,6 +1076,8 @@ export function apply(ctx, rawConfig) {
       if (kind === 'retry' || kind === 'model-selection') return
       // 新的用户请求：切换链从头开始（当前路由会在失败时重新记为已尝试）
       chain.tried = new Set()
+      chain.failedProviders = new Set()
+      chain.waits = 0
       chain.exhausted = false
     }
   })
@@ -734,6 +1090,23 @@ export function apply(ctx, rawConfig) {
     if (flags().resetOnSuccess) {
       const current = agent.model.current()
       if (current !== undefined && !sameRoute(current, chain.primary)) {
+        if (!chain.selected.has(routeOf(current))) {
+          // 冷却期间用户已手动换成别的模型：尊重用户选择，结束本条切换链
+          chains.delete(agent)
+          return
+        }
+        const cooldown = cooldowns.get(chain.primary.provider)
+        if (cooldown !== undefined && cooldown.until > Date.now()) {
+          // 主模型提供方还在限流/配额冷却期：保持备选，链保留，等冷却到期后的下一次空闲再切回
+          if (!chain.heldForCooldown) {
+            chain.heldForCooldown = true
+            log.info(
+              `[模型智能切换] 备选模型已成功回复，但 ${chain.primary.provider} 仍在冷却期`
+              + `（${Math.ceil((cooldown.until - Date.now()) / 1000)}s），暂不切回 ${routeOf(chain.primary)}。`,
+            )
+          }
+          return
+        }
         agent.model.select(chain.primary)
         log.info(`[模型智能切换] 备选模型已成功回复，切回 ${routeOf(chain.primary)}。`)
       }
@@ -748,6 +1121,7 @@ export function apply(ctx, rawConfig) {
 
   log.info(
     `[模型智能切换] 已启用：${fallbacks().length} 个备选模型，`
+    + `触发失败码 ${codes().triggerCodes.join('、')}，`
     + `失败后${flags().resetOnSuccess ? '成功即切回' : '保持备选'}。`,
   )
 }

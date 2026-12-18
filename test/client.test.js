@@ -102,11 +102,15 @@ test('row normalization, writing and op planning', async () => {
   assert.deepEqual(internals.toWritable([{ provider: 'p', model: 'm', reasoningEffort: 'high' }]),
     [{ provider: 'p', model: 'm', reasoningEffort: 'high' }])
 
-  const base = { rows: [{ provider: 'qianfan', model: 'm', reasoningEffort: '' }], resetOnSuccess: true, includeSubagents: false }
+  const base = { rows: [{ provider: 'qianfan', model: 'm', reasoningEffort: '' }], mode: 'rate-limit', resetOnSuccess: true, includeSubagents: false }
   assert.deepEqual(internals.planOps(base, base), [])
   assert.deepEqual(
     internals.planOps({ ...base, rows: [{ provider: 'qianfan02', model: 'm', reasoningEffort: '' }] }, base),
     [{ op: 'set', path: ['fallbacks'], value: [{ provider: 'qianfan02', model: 'm' }] }],
+  )
+  assert.deepEqual(
+    internals.planOps({ ...base, mode: 'all' }, base),
+    [{ op: 'set', path: ['mode'], value: 'all' }],
   )
   assert.deepEqual(
     internals.planOps({ ...base, resetOnSuccess: false, includeSubagents: true }, base),
@@ -128,14 +132,17 @@ test('snapshot baseline tolerates missing values', async () => {
   const { internals } = module
   assert.deepEqual(internals.baseOf({ value: undefined }), {
     rows: [],
+    mode: 'rate-limit',
     resetOnSuccess: true,
     includeSubagents: false,
   })
   assert.deepEqual(internals.baseOf({ value: { fallbacks: [{ provider: 'p', model: 'm' }], resetOnSuccess: false } }), {
     rows: [{ provider: 'p', model: 'm', reasoningEffort: '' }],
+    mode: 'rate-limit',
     resetOnSuccess: false,
     includeSubagents: false,
   })
+  assert.equal(internals.baseOf({ value: { mode: 'all' } }).mode, 'all')
 })
 
 test('form accessors stay bound to their instance', async () => {
