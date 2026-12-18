@@ -188,6 +188,37 @@ test('walks the fallback list in order and stops after exhaustion', async () => 
   assert.ok(h.log.some(([level, message]) => level === 'warn' && message.includes('没有剩余可用的备选模型')))
 })
 
+test('strategy=order follows the list strictly; the default smart strategy skips a provider that already failed', async () => {
+  // 同一份列表：qianfan 的两个模型排在 qianfan02 之前。第一次失败时两者都选第一个；
+  // 第一个（qianfan）也失败后，智能选择会换到没失败过的 qianfan02，按顺序则仍走列表里的下一项。
+  const fallbacks = [
+    { provider: 'qianfan', model: 'glm-5.4' },
+    { provider: 'qianfan', model: 'deepseek-v4.1-flash-1017' },
+    { provider: 'qianfan02', model: 'deepseek-v4.1-flash-1017' },
+  ]
+  const ordered = createHarness({ strategy: 'order', fallbacks })
+  const orderedAgent = createAgent()
+  fail(ordered, orderedAgent.agent, 'SERVER')
+  await flush()
+  assert.deepEqual(orderedAgent.calls.select.at(-1), fallbacks[0])
+  fail(ordered, orderedAgent.agent, 'SERVER')
+  await flush()
+  assert.deepEqual(orderedAgent.calls.select.at(-1), fallbacks[1], 'order ignores provider health')
+  assert.ok(orderedAgent.calls.followup.at(-1).source.pick.includes('order'))
+  assert.ok(ordered.log.some(([, message]) => message.includes('依据：配置顺序')))
+  ordered.dispose()
+
+  const smart = createHarness({ fallbacks })
+  const smartAgent = createAgent()
+  fail(smart, smartAgent.agent, 'SERVER')
+  await flush()
+  assert.deepEqual(smartAgent.calls.select.at(-1), fallbacks[0])
+  fail(smart, smartAgent.agent, 'SERVER')
+  await flush()
+  assert.deepEqual(smartAgent.calls.select.at(-1), fallbacks[2], 'smart prefers a provider that has not failed')
+  smart.dispose()
+})
+
 test('resetOnSuccess switches back to the primary model after a fallback reply', async () => {
   const h = createHarness()
   const { agent, calls } = createAgent()
@@ -401,6 +432,39 @@ test('volatile config fields are re-read on every use', async () => {
   assert.deepEqual(calls.select.at(-1), { provider: 'qianfan02', model: 'deepseek-v4.1-flash-1017' })
 })
 
+test('the selection strategy is re-read on every switch', async () => {
+  let strategy = 'order'
+  const fallbacks = [
+    { provider: 'qianfan', model: 'glm-5.4' },
+    { provider: 'qianfan', model: 'deepseek-v4.1-flash-1017' },
+    { provider: 'qianfan02', model: 'deepseek-v4.1-flash-1017' },
+  ]
+  const h = createHarness({
+    fallbacks: { get: () => fallbacks },
+    triggerCodes: { get: () => ['*'] },
+    ignoreCodes: { get: () => ['ABORTED'] },
+    strategy: { get: () => strategy },
+    resetOnSuccess: { get: () => true },
+    includeSubagents: { get: () => false },
+  }, null, { raw: true })
+  const { agent, calls } = createAgent()
+  fail(h, agent, 'SERVER')
+  await flush()
+  fail(h, agent, 'SERVER')
+  await flush()
+  assert.deepEqual(calls.select.at(-1), fallbacks[1], 'order takes the next list entry')
+
+  // 设置页切到智能选择：下一次失败立刻按打分挑提供方，无需重启插件
+  strategy = 'smart'
+  h.emit('session/event', agent.session, {
+    type: 'user/message',
+    data: { id: 'u1', role: 'user', content: [], source: { kind: 'user' } },
+  })
+  fail(h, agent, 'SERVER')
+  await flush()
+  assert.deepEqual(calls.select.at(-1), fallbacks[2])
+})
+
 test('a short Retry-After waits and retries the same model before switching', async () => {
   const h = createHarness()
   const { agent, calls } = createAgent()
@@ -576,6 +640,48 @@ test('rankCandidates puts cooling providers last and prefers the earliest expiry
   })
   assert.deepEqual(all.map((entry) => entry.fallback.provider), ['b', 'a'])
   assert.ok(all[0].cooling)
+})
+
+test('rankCandidates with strategy=order ignores health, speed and TPM but still honours cooldowns', () => {
+  const candidates = [
+    { fallback: { provider: 'a', model: 'm1' }, index: 0 },
+    { fallback: { provider: 'b', model: 'm1' }, index: 1 },
+    { fallback: { provider: 'b', model: 'm2' }, index: 2 },
+  ]
+  const now = 10_000
+  const speed = new Map([
+    ['a/m1', { ts: now - 1000, generated: 100, genMs: 1000 }],
+    ['b/m1', { ts: now - 1000, generated: 300, genMs: 1000 }],
+    ['b/m2', { ts: now - 1000, generated: 200, genMs: 1000 }],
+  ])
+  const ranked = rankCandidates(candidates, {
+    strategy: 'order',
+    now,
+    speed,
+    failedProviders: new Set(['a']),
+    currentProvider: 'a',
+    recentTokens: new Map([['a/m1', 150_000]]),
+  })
+  assert.deepEqual(ranked.map((entry) => entry.key), ['a/m1', 'b/m1', 'b/m2'])
+  assert.deepEqual(ranked[0].reasons, ['order'])
+
+  // 冷却与策略无关：有未冷却候选时丢弃冷却中的
+  const cooling = rankCandidates(candidates, {
+    strategy: 'order',
+    now,
+    cooldowns: new Map([['a', { until: now + 30_000 }]]),
+  })
+  assert.deepEqual(cooling.map((entry) => entry.key), ['b/m1', 'b/m2'])
+
+  // 全部冷却时取最早到期的
+  const all = rankCandidates(candidates, {
+    strategy: 'order',
+    now,
+    cooldowns: new Map([['a', { until: now + 30_000 }], ['b', { until: now + 5_000 }]]),
+  })
+  assert.deepEqual(all.map((entry) => entry.fallback.provider), ['b', 'b', 'a'])
+  assert.ok(all[0].cooling)
+  assert.deepEqual(all[0].reasons, ['order', 'cooldown:5s'])
 })
 
 test('cooldownFor, effectiveTriggerCodes and the rate-limit helpers', () => {

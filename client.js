@@ -43,8 +43,9 @@ window.__ModuleLoader__.load({
     const ZH = {
       nav: '模型智能切换',
       title: '模型智能切换',
-      intro: '当前模型请求失败时，按下面的顺序自动切换到备选模型并继续生成。',
-      orderHint: '列表按从上到下的顺序尝试；某个备选模型请求也失败时会继续尝试下一个。',
+      intro: '当前模型请求失败时，自动切换到下面的备选模型并继续生成。',
+      orderHint: '当前为「按顺序」：列表按从上到下的顺序尝试；某个备选模型请求也失败时会继续尝试下一个。',
+      smartHint: '当前为「智能选择」：每次从列表里挑一个最优备选（优先没失败过的提供方，其次生成速度更快、最近 TPM 更低），列表顺序只作为兜底。',
       provider: '提供方',
       model: '模型',
       effort: '推理强度',
@@ -63,6 +64,7 @@ window.__ModuleLoader__.load({
       remove: '删除',
       moveUp: '上移',
       moveDown: '下移',
+      dragHint: '拖动调整顺序',
       reset: '恢复默认',
       save: '保存',
       saving: '保存中…',
@@ -79,6 +81,11 @@ window.__ModuleLoader__.load({
       includeSubagentsHint: '开启后，子代理（subagent）的模型失败也会走备选列表。',
       rateLimitOnly: '只在限流 / 服务不可用时切换',
       rateLimitOnlyHint: '开启时，凭据失效、模型不存在、上下文超限等失败直接报错，不换模型；关闭后任何失败码都会尝试备选。',
+      strategy: '备选选择策略',
+      strategyOrder: '按顺序',
+      strategySmart: '智能选择',
+      strategyOrderHint: '严格按备选列表从上到下尝试；冷却期内的提供方始终排到最后。',
+      strategySmartHint: '按提供方健康度、实测生成速度、最近 TPM 打分挑选备选，列表顺序只作为兜底；冷却期内的提供方始终排到最后。',
       usageTitle: '最近一分钟调用量',
       usageHint: '数据来自本机 DSH 进程内所有模型请求的 usage 计数，每 2 秒刷新一次。',
       usageTpm: 'TPM（令牌/分钟）',
@@ -113,8 +120,9 @@ window.__ModuleLoader__.load({
     const EN = {
       nav: 'Model smart switching',
       title: 'Model smart switching',
-      intro: 'When the current model request fails, switch to the fallback models below in order and continue generating.',
-      orderHint: 'Models are tried from top to bottom; if a fallback also fails, the next one is tried.',
+      intro: 'When the current model request fails, switch to one of the fallback models below and continue generating.',
+      orderHint: 'Currently "In order": models are tried from top to bottom; if a fallback also fails, the next one is tried.',
+      smartHint: 'Currently "Smart": each switch picks the best fallback (providers that have not failed first, then faster generation speed and lower recent TPM); list order is only the tie-breaker.',
       provider: 'Provider',
       model: 'Model',
       effort: 'Reasoning effort',
@@ -133,6 +141,7 @@ window.__ModuleLoader__.load({
       remove: 'Remove',
       moveUp: 'Move up',
       moveDown: 'Move down',
+      dragHint: 'Drag to reorder',
       reset: 'Restore defaults',
       save: 'Save',
       saving: 'Saving…',
@@ -149,6 +158,11 @@ window.__ModuleLoader__.load({
       includeSubagentsHint: 'When on, failed subagent requests walk the same fallback list.',
       rateLimitOnly: 'Only switch on rate limits and outages',
       rateLimitOnlyHint: 'When on, credential, missing-model and context-limit failures surface as errors instead of switching; when off, any failure code tries a fallback.',
+      strategy: 'Fallback selection strategy',
+      strategyOrder: 'In order',
+      strategySmart: 'Smart',
+      strategyOrderHint: 'Strictly try the fallback list from top to bottom; providers in cooldown always go last.',
+      strategySmartHint: 'Score fallbacks by provider health, measured generation speed and recent TPM; list order is only the tie-breaker, and providers in cooldown always go last.',
       usageTitle: 'Last-minute usage',
       usageHint: 'Counted from this DSH host’s model requests (usage chunks), refreshed every 2 seconds.',
       usageTpm: 'TPM (tokens/min)',
@@ -223,6 +237,20 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /**
+     * 把第 from 行移到第 to 行的位置，其余行相对顺序不变。
+     * 越界、原地不动或参数不是整数时返回原数组（同一引用），方便调用方直接判等。
+     */
+    function reorderRows(rows, from, to) {
+      if (!Array.isArray(rows)) return rows
+      if (!Number.isInteger(from) || !Number.isInteger(to)) return rows
+      if (from === to || from < 0 || from >= rows.length || to < 0 || to >= rows.length) return rows
+      const next = rows.slice()
+      const [row] = next.splice(from, 1)
+      next.splice(to, 0, row)
+      return next
+    }
+
     /** 当前编辑态 → 设置写入操作（只写真正变化的字段）。 */
     function planOps(current, base) {
       const ops = []
@@ -232,6 +260,9 @@ window.__ModuleLoader__.load({
       }
       if (current.mode !== base.mode) {
         ops.push({ op: 'set', path: ['mode'], value: current.mode })
+      }
+      if (current.strategy !== base.strategy) {
+        ops.push({ op: 'set', path: ['strategy'], value: current.strategy })
       }
       if (current.resetOnSuccess !== base.resetOnSuccess) {
         ops.push({ op: 'set', path: ['resetOnSuccess'], value: current.resetOnSuccess })
@@ -246,7 +277,7 @@ window.__ModuleLoader__.load({
     function restoreOps(user) {
       const source = user !== null && typeof user === 'object' ? user : {}
       const ops = []
-      for (const field of ['fallbacks', 'mode', 'resetOnSuccess', 'includeSubagents']) {
+      for (const field of ['fallbacks', 'mode', 'strategy', 'resetOnSuccess', 'includeSubagents']) {
         if (Object.prototype.hasOwnProperty.call(source, field)) ops.push({ op: 'unset', path: [field] })
       }
       return ops
@@ -258,6 +289,7 @@ window.__ModuleLoader__.load({
       return {
         rows: readList(value),
         mode: value.mode === 'all' ? 'all' : 'rate-limit',
+        strategy: value.strategy === 'order' ? 'order' : 'smart',
         resetOnSuccess: value.resetOnSuccess === false ? false : true,
         includeSubagents: value.includeSubagents === true,
       }
@@ -295,6 +327,12 @@ window.__ModuleLoader__.load({
         color: 'var(--dsw-alias-label-tertiary)',
         textAlign: 'center',
       },
+      /** 拖动手柄：序号本身可拖动，光标提示可抓取；只禁选文字，不影响整行其它控件。 */
+      dragHandle: { cursor: 'grab', userSelect: 'none', padding: '4px 0' },
+      /** 正在被拖动的行：淡出，让人看清落点。 */
+      rowDragging: { opacity: 0.45 },
+      /** 落点提示：在行的上边缘画一条主题色线，表示松手后拖动行会插到这里。 */
+      rowDropTarget: { boxShadow: 'inset 0 2px 0 0 var(--dsw-alias-state-business-primary)' },
       row: {
         minHeight: '44px',
         padding: '6px 0',
@@ -377,6 +415,8 @@ window.__ModuleLoader__.load({
       status: { fontSize: '12px' },
       statusError: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' },
       toggleRow: { display: 'flex', flexDirection: 'column', gap: '4px' },
+      /** 策略下拉 + 说明：限宽，避免下拉框在宽卡片里拉得过宽。 */
+      strategyRow: { display: 'flex', flexDirection: 'column', gap: '6px', maxWidth: '340px' },
       toggle: { display: 'flex', gap: '8px', alignItems: 'center', fontSize: '13px', color: 'var(--dsw-alias-label-primary)' },
       empty: {
         padding: '18px',
@@ -592,9 +632,10 @@ window.__ModuleLoader__.load({
     /**
      * 一行备选模型：模型（提供方作分组标题的平铺下拉）/ 推理强度 / 实时指标 + 调序删除按钮。
      * 目录不可用时退回提供方 + 模型两个文本框。
+     * 序号是拖动手柄：只有它可拖动，行内的下拉与输入框仍能正常点选。
      */
     function FallbackRowView(props) {
-      const { row, index, count, editable, stats, speed, now, catalog, t } = props
+      const { row, index, count, editable, stats, speed, now, catalog, t, drag } = props
       const first = index === 0
       const last = index === count - 1
       const provider = row.provider.trim()
@@ -602,10 +643,26 @@ window.__ModuleLoader__.load({
       // 目录可用时用下拉选择（避免手打错 provider/model）；不可用时退回文本输入
       const pick = catalog.ready
       const efforts = pick ? catalog.effortsOf(provider, model) : []
+      const dragging = drag !== null && drag !== undefined && drag.from === index
+      const dropTarget = drag !== null && drag !== undefined && drag.over === index && drag.from !== index
       return h('div', {
-        style: index === 0 ? { ...S.rowGrid, ...S.row } : { ...S.rowGrid, ...S.row, ...S.rowDivided },
+        style: {
+          ...S.rowGrid,
+          ...S.row,
+          ...(index === 0 ? null : S.rowDivided),
+          ...(dragging ? S.rowDragging : null),
+          ...(dropTarget ? S.rowDropTarget : null),
+        },
+        onDragOver: (event) => props.onDragOver(event, index),
+        onDrop: (event) => props.onDrop(event, index),
+        onDragEnd: () => props.onDragEnd(),
       },
-        h('span', { style: S.rank }, String(index + 1)),
+        h('span', {
+          style: editable ? { ...S.rank, ...S.dragHandle } : S.rank,
+          title: editable ? t('dragHint') : undefined,
+          draggable: editable ? true : undefined,
+          onDragStart: (event) => props.onDragStart(event, index),
+        }, String(index + 1)),
         pick
           ? h(SelectField, {
             hideLabel: true,
@@ -723,6 +780,8 @@ window.__ModuleLoader__.load({
       const snapshot = useFormSnapshot(form)
       const [draft, setDraft] = React.useState(null)
       const [phase, setPhase] = React.useState('idle')
+      // 拖动排序：记录「正在拖第几行」与「指针当前悬停在第几行」
+      const [drag, setDrag] = React.useState(null)
       const usage = useUsage()
       const usageData = usage.data
       const models = useModels()
@@ -762,6 +821,40 @@ window.__ModuleLoader__.load({
           rows.splice(target, 0, row)
           return { ...state, rows }
         })
+      }
+
+      /** 开始拖动：只认序号手柄发起的拖动，拖动影像显示整行。 */
+      const startDrag = (event, index) => {
+        if (!editable) return
+        const transfer = event.dataTransfer
+        if (transfer) {
+          transfer.effectAllowed = 'move'
+          // Firefox 不设置数据就不会真正开始拖动
+          transfer.setData('text/plain', String(index))
+          const row = event.currentTarget?.parentElement
+          if (row && typeof transfer.setDragImage === 'function') {
+            transfer.setDragImage(row, 12, row.clientHeight / 2)
+          }
+        }
+        setDrag({ from: index, over: index })
+      }
+
+      /** 指针悬停在某行上：只有本面板发起的拖动才接受，并记录落点。 */
+      const hoverDrag = (event, index) => {
+        if (drag === null) return
+        event.preventDefault()
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+        setDrag((previous) => (previous === null || previous.over === index ? previous : { ...previous, over: index }))
+      }
+
+      /** 松手：把拖动行移到落点行的位置（原地不动则什么都不做）。 */
+      const dropDrag = (event, index) => {
+        if (drag === null) return
+        event.preventDefault()
+        const from = drag.from
+        setDrag(null)
+        if (from === index) return
+        edit((state) => ({ ...state, rows: reorderRows(state.rows, from, index) }))
       }
 
       const invalid = current.rows.some(
@@ -833,6 +926,11 @@ window.__ModuleLoader__.load({
               now: usageData?.now,
               catalog,
               t,
+              drag,
+              onDragStart: startDrag,
+              onDragOver: hoverDrag,
+              onDrop: dropDrag,
+              onDragEnd: () => setDrag(null),
               onField: setRow,
               onMove: move,
               onRemove: (at) => edit((state) => ({
@@ -842,7 +940,7 @@ window.__ModuleLoader__.load({
             }))))
       return h('div', { style: S.page },
         header,
-        h('div', { style: S.hint }, t('orderHint')),
+        h('div', { style: S.hint }, t(current.strategy === 'order' ? 'orderHint' : 'smartHint')),
         catalog.ready
           ? null
           : h('div', { style: S.hint }, models.phase === 'failed' ? t('catalogUnavailable') : t('catalogLoading')),
@@ -859,6 +957,19 @@ window.__ModuleLoader__.load({
             })),
           }, t('add'))),
         h('div', { style: S.card },
+          h('div', { style: S.strategyRow },
+            h(SelectField, {
+              label: t('strategy'),
+              value: current.strategy,
+              options: [
+                { value: 'order', label: t('strategyOrder') },
+                { value: 'smart', label: t('strategySmart') },
+              ],
+              disabled: !editable,
+              onChange: (value) => edit((state) => ({ ...state, strategy: value === 'order' ? 'order' : 'smart' })),
+            }),
+            h('span', { style: S.hint },
+              t(current.strategy === 'order' ? 'strategyOrderHint' : 'strategySmartHint'))),
           h(Toggle, {
             label: t('rateLimitOnly'),
             hint: t('rateLimitOnlyHint'),
@@ -1470,9 +1581,10 @@ window.__ModuleLoader__.load({
       apply,
       // 供本地单测（浏览器侧不使用）
       internals: {
-        normalizeRow, readList, toWritable, planOps, restoreOps, baseOf, bindForm, formatNumber,
+        normalizeRow, readList, toWritable, reorderRows, planOps, restoreOps, baseOf, bindForm, formatNumber,
         modelColor, modelBuckets, stackedBars, indexByRoute, formatRate, formatAge, SPEED_STALE_MS,
         modelGroups, encodeRoute, decodeRoute, routeLabel, effortOptions,
+        FallbackRowView,
       },
     }
   },

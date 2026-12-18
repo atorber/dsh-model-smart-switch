@@ -147,6 +147,10 @@ export const Config = z.object({
     .description('触发范围：rate-limit=仅限流/配额/服务不可用类失败；all=任何失败码（triggerCodes 填了具体错误码时以填写值为准）')
     .volatile()
     .default('rate-limit'),
+  strategy: z.union([z.const('order'), z.const('smart')])
+    .description('备选选择策略：order=按备选列表顺序取第一个还没试过的；smart=按提供方健康度、实测速度、最近 TPM 打分选择。冷却在两种策略下都生效')
+    .volatile()
+    .default('smart'),
   cooldownMs: z.number().min(0)
     .description('限流（RATE_LIMIT / HTTP_429）后该提供方的冷却时长（毫秒）：冷却期内跳过同提供方的备选，也不切回主模型')
     .volatile()
@@ -234,11 +238,14 @@ function nonNegative(value, fallback) {
  * 4. 最近 60 秒 TPM 越低越好；
  * 5. 配置顺序兜底。
  *
+ * 策略为 `order` 时不打分（2~4 全部跳过），严格按配置顺序取第一个；冷却规则照常生效。
+ *
  * @param candidates - `{ fallback, index }` 列表（index 为配置顺序）
  * @param context - 选路上下文（缺省值用于纯函数测试）
  */
 export function rankCandidates(candidates, context = {}) {
   const {
+    strategy = 'smart',
     failedProviders = new Set(),
     currentProvider,
     cooldowns = new Map(),
@@ -247,12 +254,15 @@ export function rankCandidates(candidates, context = {}) {
     now = Date.now(),
     speedFreshMs = SPEED_FRESH_MS,
   } = context
+  const byOrder = strategy === 'order'
   const scored = (Array.isArray(candidates) ? candidates : []).map((candidate) => {
     const { fallback, index } = candidate
     const key = routeOf(fallback)
     const reasons = []
     let score = 0
-    if (!failedProviders.has(fallback.provider)) {
+    if (byOrder) {
+      reasons.push('order')
+    } else if (!failedProviders.has(fallback.provider)) {
       score += 1000
       reasons.push('fresh-provider')
     } else if (fallback.provider !== currentProvider) {
@@ -264,17 +274,19 @@ export function rankCandidates(candidates, context = {}) {
     const cooldown = cooldowns.get(fallback.provider)
     const cooling = cooldown !== undefined && cooldown.until > now
     if (cooling) reasons.push(`cooldown:${Math.ceil((cooldown.until - now) / 1000)}s`)
-    const reading = speed.get(key)
-    if (reading !== undefined && typeof reading.ts === 'number' && now - reading.ts <= speedFreshMs
-      && reading.genMs > 0 && reading.generated > 0) {
-      const throughput = reading.generated / (reading.genMs / 1000)
-      score += Math.min(300, throughput)
-      reasons.push(`speed:${throughput.toFixed(1)}t/s`)
-    }
-    const tokens = recentTokens.get(key) ?? 0
-    if (tokens > 0) {
-      score -= Math.min(200, tokens / 1000)
-      reasons.push(`tpm:${Math.round(tokens / 1000)}k`)
+    if (!byOrder) {
+      const reading = speed.get(key)
+      if (reading !== undefined && typeof reading.ts === 'number' && now - reading.ts <= speedFreshMs
+        && reading.genMs > 0 && reading.generated > 0) {
+        const throughput = reading.generated / (reading.genMs / 1000)
+        score += Math.min(300, throughput)
+        reasons.push(`speed:${throughput.toFixed(1)}t/s`)
+      }
+      const tokens = recentTokens.get(key) ?? 0
+      if (tokens > 0) {
+        score -= Math.min(200, tokens / 1000)
+        reasons.push(`tpm:${Math.round(tokens / 1000)}k`)
+      }
     }
     return { fallback, index, key, score, cooling, cooldownUntil: cooling ? cooldown.until : 0, reasons }
   })
@@ -593,6 +605,8 @@ export function apply(ctx, rawConfig) {
     shortRetryAfterMs: nonNegative(live(config.shortRetryAfterMs), 5_000),
     maxWaitRetries: Math.floor(nonNegative(live(config.maxWaitRetries), 1)),
   })
+  /** 备选选择策略（每次现场读取，非法值回落到智能选择）。 */
+  const strategy = () => (live(config.strategy) === 'order' ? 'order' : 'smart')
   const log = ctx.logger
   let disposed = false
   /** 原地等待用的定时器；插件释放时一并清掉。 */
@@ -878,6 +892,7 @@ export function apply(ctx, rawConfig) {
     if (candidates.length === 0) return undefined
     const now = Date.now()
     return rankCandidates(candidates, {
+      strategy: strategy(),
       failedProviders: chain.failedProviders,
       currentProvider: chain.failedRoute.provider,
       cooldowns,
@@ -885,6 +900,12 @@ export function apply(ctx, rawConfig) {
       recentTokens: recentTokens(now),
       now,
     })[0]
+  }
+
+  /** 选路依据的可读文本：顺序策略直接写“配置顺序”，冷却信息照常附上。 */
+  const whyPicked = (next) => {
+    const rest = next.reasons.filter((reason) => reason !== 'order')
+    return next.reasons.includes('order') ? ['配置顺序', ...rest].join('、') : rest.join('、') || '配置顺序'
   }
 
   /** agent 空闲后执行切换：记录新路由并唤醒 agent 用备选模型继续。 */
@@ -1042,7 +1063,7 @@ export function apply(ctx, rawConfig) {
     log.info(
       `[模型智能切换] ${routeOf(failed)} 请求失败（${failure.code}），`
       + `空闲后切换到 ${next.key} 继续${next.cooling ? '（所有备选都在冷却期，取最早到期的）' : ''}。`
-      + `依据：${next.reasons.join('、') || '配置顺序'}。`,
+      + `依据：${whyPicked(next)}。`,
     )
     void agent.whenIdle().then(() => resume(agent)).catch((cause) => {
       log.warn(`[模型智能切换] 等待 agent 空闲失败：${String(cause)}`)
@@ -1122,6 +1143,7 @@ export function apply(ctx, rawConfig) {
   log.info(
     `[模型智能切换] 已启用：${fallbacks().length} 个备选模型，`
     + `触发失败码 ${codes().triggerCodes.join('、')}，`
+    + `选路策略${strategy() === 'order' ? '按顺序' : '智能选择'}，`
     + `失败后${flags().resetOnSuccess ? '成功即切回' : '保持备选'}。`,
   )
 }

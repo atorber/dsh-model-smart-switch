@@ -102,7 +102,7 @@ test('row normalization, writing and op planning', async () => {
   assert.deepEqual(internals.toWritable([{ provider: 'p', model: 'm', reasoningEffort: 'high' }]),
     [{ provider: 'p', model: 'm', reasoningEffort: 'high' }])
 
-  const base = { rows: [{ provider: 'qianfan', model: 'm', reasoningEffort: '' }], mode: 'rate-limit', resetOnSuccess: true, includeSubagents: false }
+  const base = { rows: [{ provider: 'qianfan', model: 'm', reasoningEffort: '' }], mode: 'rate-limit', strategy: 'smart', resetOnSuccess: true, includeSubagents: false }
   assert.deepEqual(internals.planOps(base, base), [])
   assert.deepEqual(
     internals.planOps({ ...base, rows: [{ provider: 'qianfan02', model: 'm', reasoningEffort: '' }] }, base),
@@ -113,6 +113,10 @@ test('row normalization, writing and op planning', async () => {
     [{ op: 'set', path: ['mode'], value: 'all' }],
   )
   assert.deepEqual(
+    internals.planOps({ ...base, strategy: 'order' }, base),
+    [{ op: 'set', path: ['strategy'], value: 'order' }],
+  )
+  assert.deepEqual(
     internals.planOps({ ...base, resetOnSuccess: false, includeSubagents: true }, base),
     [
       { op: 'set', path: ['resetOnSuccess'], value: false },
@@ -121,10 +125,85 @@ test('row normalization, writing and op planning', async () => {
   )
 
   assert.deepEqual(internals.restoreOps(undefined), [])
-  assert.deepEqual(internals.restoreOps({ fallbacks: [], includeSubagents: true }), [
+  assert.deepEqual(internals.restoreOps({ fallbacks: [], strategy: 'order', includeSubagents: true }), [
     { op: 'unset', path: ['fallbacks'] },
+    { op: 'unset', path: ['strategy'] },
     { op: 'unset', path: ['includeSubagents'] },
   ])
+})
+
+test('reorderRows moves one row and leaves the rest in relative order', async () => {
+  const { module } = await loadClient()
+  const { reorderRows } = module.internals
+  const rows = [{ provider: 'a' }, { provider: 'b' }, { provider: 'c' }]
+  const names = (list) => list.map((row) => row.provider)
+
+  assert.deepEqual(names(reorderRows(rows, 2, 0)), ['c', 'a', 'b'], 'dragged to the top')
+  assert.deepEqual(names(reorderRows(rows, 0, 2)), ['b', 'c', 'a'], 'dragged to the bottom')
+  assert.deepEqual(names(reorderRows(rows, 0, 1)), ['b', 'a', 'c'])
+  assert.deepEqual(names(rows), ['a', 'b', 'c'], 'the input array is never mutated')
+
+  // 原地不动、越界、非整数：返回同一个数组，调用方据此判定“没有变化”
+  assert.equal(reorderRows(rows, 1, 1), rows)
+  assert.equal(reorderRows(rows, -1, 0), rows)
+  assert.equal(reorderRows(rows, 0, 3), rows)
+  assert.equal(reorderRows(rows, 0.5, 1), rows)
+  assert.equal(reorderRows(rows, '0', 1), rows)
+  assert.equal(reorderRows(undefined, 0, 1), undefined)
+})
+
+test('fallback rows carry a drag handle, drop handlers and drag feedback', async () => {
+  const { module } = await loadClient()
+  const { FallbackRowView } = module.internals
+  const props = {
+    row: { provider: 'qianfan', model: 'm', reasoningEffort: '' },
+    index: 1,
+    count: 3,
+    editable: true,
+    stats: undefined,
+    speed: undefined,
+    now: 0,
+    catalog: { ready: false, modelGroups: [], effortsOf: () => [] },
+    t: (key) => key,
+    drag: { from: 0, over: 1 },
+    onField: () => {},
+    onMove: () => {},
+    onRemove: () => {},
+    onDragStart: () => {},
+    onDragOver: () => {},
+    onDrop: () => {},
+    onDragEnd: () => {},
+  }
+  const tree = FallbackRowView(props)
+  assert.equal(tree.type, 'div')
+  assert.equal(typeof tree.props.onDragOver, 'function')
+  assert.equal(typeof tree.props.onDrop, 'function')
+  assert.equal(typeof tree.props.onDragEnd, 'function')
+  assert.equal(tree.props.style.opacity, undefined, 'the hovered row is not the dragged one')
+  assert.equal(typeof tree.props.style.boxShadow, 'string', 'the drop target is highlighted')
+
+  // 第一格是序号手柄：可编辑时可拖动，并带提示
+  const handle = tree.children[0]
+  assert.equal(handle.type, 'span')
+  assert.equal(handle.props.draggable, true)
+  assert.equal(handle.props.title, 'dragHint')
+  assert.equal(typeof handle.props.onDragStart, 'function')
+  assert.deepEqual(handle.children, ['2'])
+
+  // 被拖动的那一行淡出，且不显示落点线
+  const dragged = FallbackRowView({ ...props, index: 0 })
+  assert.equal(dragged.props.style.opacity, 0.45)
+  assert.equal(dragged.props.style.boxShadow, undefined)
+
+  // 没有拖动进行中：不显示任何反馈
+  const idle = FallbackRowView({ ...props, drag: null })
+  assert.equal(idle.props.style.opacity, undefined)
+  assert.equal(idle.props.style.boxShadow, undefined)
+
+  // 只读时手柄不可拖动
+  const readOnly = FallbackRowView({ ...props, editable: false })
+  assert.equal(readOnly.children[0].props.draggable, undefined)
+  assert.equal(readOnly.children[0].props.title, undefined)
 })
 
 test('snapshot baseline tolerates missing values', async () => {
@@ -133,16 +212,20 @@ test('snapshot baseline tolerates missing values', async () => {
   assert.deepEqual(internals.baseOf({ value: undefined }), {
     rows: [],
     mode: 'rate-limit',
+    strategy: 'smart',
     resetOnSuccess: true,
     includeSubagents: false,
   })
   assert.deepEqual(internals.baseOf({ value: { fallbacks: [{ provider: 'p', model: 'm' }], resetOnSuccess: false } }), {
     rows: [{ provider: 'p', model: 'm', reasoningEffort: '' }],
     mode: 'rate-limit',
+    strategy: 'smart',
     resetOnSuccess: false,
     includeSubagents: false,
   })
   assert.equal(internals.baseOf({ value: { mode: 'all' } }).mode, 'all')
+  assert.equal(internals.baseOf({ value: { strategy: 'order' } }).strategy, 'order')
+  assert.equal(internals.baseOf({ value: { strategy: 'whatever' } }).strategy, 'smart', 'unknown values fall back to smart')
 })
 
 test('form accessors stay bound to their instance', async () => {
