@@ -16,6 +16,7 @@ import {
   effectiveTriggerCodes,
   isRateLimitCode,
   isSameOriginRequest,
+  isTpmRateLimit,
   rankCandidates,
   retryAfterOf,
 } from '../index.js'
@@ -34,12 +35,14 @@ function createHarness(config = {}, catalog = null, { raw = false } = {}) {
   const log = []
   const disposers = []
   const routes = []
+  const prepends = []
   const ctx = {
     logger: {
       info: (message) => log.push(['info', message]),
       warn: (message) => log.push(['warn', message]),
     },
-    on(type, handler) {
+    on(type, handler, options) {
+      if (options === true || options?.prepend === true) prepends.push(type)
       const set = listeners.get(type) ?? new Set()
       set.add(handler)
       listeners.set(type, set)
@@ -66,10 +69,17 @@ function createHarness(config = {}, catalog = null, { raw = false } = {}) {
   return {
     log,
     routes,
+    prepends,
     emit(type, ...args) {
       const set = listeners.get(type)
       assert.ok(set, `no listener for ${type}`)
       for (const handler of set) handler(...args)
+    },
+    /** 逐个调用监听器并返回它们的返回值（瀑布流监听器测试用；返回值会被等待）。 */
+    invoke(type, ...args) {
+      const set = listeners.get(type)
+      assert.ok(set, `no listener for ${type}`)
+      return Promise.all([...set].map((handler) => handler(...args)))
     },
     dispose() {
       for (const dispose of disposers) dispose?.()
@@ -105,6 +115,16 @@ function llmFailure(code = 'SERVER') {
 /** 带提供方 Retry-After 的限流错误（普通对象，failureOf 按结构识别）。 */
 function rateLimited(retryAfterMs) {
   return { failure: { message: 'rate limited', code: 'RATE_LIMIT', providerRetryAfterMs: retryAfterMs } }
+}
+
+/** 提供方的每分钟 token 限流：原生错误码在失败文案里，归一后的失败码是 RATE_LIMIT。 */
+function tpmFailure(extra = {}) {
+  return {
+    message: '429: {"code":"tpm_rate_limit_exceeded","message":"Rate limit reached for TPM","type":"rate_limit_exceeded"}',
+    code: 'RATE_LIMIT',
+    status: 429,
+    ...extra,
+  }
 }
 
 async function flush() {
@@ -495,6 +515,84 @@ test('waiting is skipped when disabled or when the provider asks for a long wait
   assert.equal(second.calls.select.length, 1)
 })
 
+test('a TPM rate limit skips the built-in retry and switches immediately', async () => {
+  const h = createHarness()
+  assert.ok(h.prepends.includes('agent/request-error'), 'the veto listener runs before the built-in retry')
+  const { agent, calls } = createAgent()
+  let delegated = 0
+  const [action] = await h.invoke('agent/request-error', { agent, turn: 1, step: 1, provider: 'tc', failure: tpmFailure() }, async () => {
+    delegated += 1
+    return { kind: 'retry' }
+  })
+  assert.equal(action, undefined, 'nothing is returned, so the loop closes the step instead of retrying')
+  assert.equal(delegated, 0, 'the built-in same-model retry never runs')
+  assert.ok(h.log.some(([, message]) => message.includes('跳过内置的同模型重试')))
+
+  // 提供方只要求等 5ms 也不原地等待，直接切到备选
+  failWith(h, agent, { failure: tpmFailure({ providerRetryAfterMs: 5 }) })
+  await flush()
+  assert.deepEqual(calls.select, [FALLBACKS[0]])
+  assert.equal(calls.followup.length, 1)
+})
+
+test('other failures are handed to the built-in retry unchanged', async () => {
+  const h = createHarness()
+  const { agent, calls } = createAgent()
+  const retry = async () => ({ kind: 'retry' })
+  // 普通限流（非 TPM）
+  assert.deepEqual(
+    await h.invoke('agent/request-error', { agent, provider: 'tc', failure: { message: 'rate limit exceeded (RPM)', code: 'RATE_LIMIT' } }, retry),
+    [{ kind: 'retry' }],
+  )
+  // 非限流失败
+  assert.deepEqual(
+    await h.invoke('agent/request-error', { agent, provider: 'tc', failure: { message: 'boom', code: 'SERVER' } }, retry),
+    [{ kind: 'retry' }],
+  )
+  // 短暂限流的原地等待照常生效
+  failWith(h, agent, rateLimited(5))
+  await sleep(40)
+  assert.equal(calls.select.length, 0, 'stays on the same model')
+  assert.equal(calls.followup.length, 1)
+})
+
+test('skipRetryOnTpm=false keeps the built-in retry for TPM limits', async () => {
+  const h = createHarness({ skipRetryOnTpm: false })
+  const { agent, calls } = createAgent()
+  assert.deepEqual(
+    await h.invoke('agent/request-error', { agent, provider: 'tc', failure: tpmFailure({ providerRetryAfterMs: 5 }) }, async () => ({ kind: 'retry' })),
+    [{ kind: 'retry' }],
+  )
+  failWith(h, agent, { failure: tpmFailure({ providerRetryAfterMs: 5 }) })
+  await sleep(40)
+  assert.equal(calls.select.length, 0, 'the same-model wait still happens when the feature is off')
+  assert.equal(calls.followup.length, 1)
+})
+
+test('the TPM veto is withheld when the plugin cannot leave the failed provider', async () => {
+  const retry = async () => ({ kind: 'retry' })
+  const run = (h, agent, failure = tpmFailure()) => h.invoke('agent/request-error', { agent, provider: 'tc', failure }, retry)
+  // 备选里只有同一提供方的模型：留在原模型等内置重试更划算
+  const same = createHarness({ fallbacks: [{ provider: 'tc', model: 'other' }] })
+  assert.deepEqual(await run(same, createAgent().agent), [{ kind: 'retry' }])
+  // 没有备选
+  assert.deepEqual(await run(createHarness({ fallbacks: [] }), createAgent().agent), [{ kind: 'retry' }])
+  // 失败码被忽略
+  assert.deepEqual(await run(createHarness({ ignoreCodes: ['RATE_LIMIT'] }), createAgent().agent), [{ kind: 'retry' }])
+  // 子代理默认不切换
+  assert.deepEqual(await run(createHarness(), createAgent({ origin: 'subagent' }).agent), [{ kind: 'retry' }])
+
+  // 备选全部试过
+  const exhausted = createHarness()
+  const { agent, calls } = createAgent()
+  for (let i = 0; i < 4; i += 1) {
+    fail(exhausted, agent, 'SERVER')
+    await flush()
+  }
+  assert.equal(calls.select.length, 3)
+  assert.deepEqual(await run(exhausted, agent), [{ kind: 'retry' }])
+})
+
 test('a rate-limited primary provider is not switched back to until its cooldown expires', async () => {
   const h = createHarness({ cooldownMs: 20 })
   const { agent, calls } = createAgent()
@@ -704,6 +802,19 @@ test('cooldownFor, effectiveTriggerCodes and the rate-limit helpers', () => {
   assert.equal(retryAfterOf({ providerRetryAfterMs: 5 }), 5)
   assert.equal(retryAfterOf({ providerRetryAfterMs: -1 }), 0)
   assert.equal(retryAfterOf(undefined), 0)
+})
+
+test('isTpmRateLimit recognises the provider TPM limit by raw code or wording', () => {
+  assert.ok(isTpmRateLimit({ code: 'RATE_LIMIT', message: tpmFailure().message }))
+  assert.ok(isTpmRateLimit({ code: 'tpm_rate_limit_exceeded', message: '' }))
+  assert.ok(isTpmRateLimit({ code: 'RATE_LIMIT', message: 'Rate limit reached for TPM' }))
+  assert.ok(isTpmRateLimit({ code: 'RATE_LIMIT', message: 'TPM limit exceeded, please retry after 20s' }))
+  assert.ok(isTpmRateLimit({ code: 'RATE_LIMIT', message: 'Rate limit for tokens per minute reached' }))
+  assert.equal(isTpmRateLimit({ code: 'RATE_LIMIT', message: 'Rate limit reached for RPM' }), false)
+  assert.equal(isTpmRateLimit({ code: 'RATE_LIMIT', message: 'Too many requests' }), false)
+  assert.equal(isTpmRateLimit({ code: 'QUOTA', message: 'insufficient balance' }), false)
+  assert.equal(isTpmRateLimit({}), false)
+  assert.equal(isTpmRateLimit(undefined), false)
 })
 
 test('isSameOriginRequest only lets same-origin browser requests through', () => {

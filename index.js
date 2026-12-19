@@ -16,6 +16,8 @@
  *
  * 内置 `llm-retry` 负责同一模型的重试（限流/超时/服务端错误等会先重试若干次），
  * 本插件只在其放弃之后接管，因此两者天然互补。
+ * 例外是提供方的 TPM 限流（tpm_rate_limit_exceeded）：每分钟的 token 配额已经用完，
+ * 重试原模型多半照样失败，所以跳过内置重试，直接切到其它提供方的模型。
  */
 import { randomUUID } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
@@ -151,6 +153,10 @@ export const Config = z.object({
     .description('备选选择策略：order=按备选列表顺序取第一个还没试过的；smart=按提供方健康度、实测速度、最近 TPM 打分选择。冷却在两种策略下都生效')
     .volatile()
     .default('smart'),
+  skipRetryOnTpm: z.boolean()
+    .description('TPM 限流（tpm_rate_limit_exceeded）时跳过内置的同模型重试，直接切换到其它提供方的模型')
+    .volatile()
+    .default(true),
   cooldownMs: z.number().min(0)
     .description('限流（RATE_LIMIT / HTTP_429）后该提供方的冷却时长（毫秒）：冷却期内跳过同提供方的备选，也不切回主模型')
     .volatile()
@@ -209,6 +215,20 @@ export function effectiveTriggerCodes(triggerCodes, mode) {
 /** 是否属于「被限流」：归一化的 RATE_LIMIT，或没有归一化的 HTTP_429。 */
 export function isRateLimitCode(code) {
   return code === 'RATE_LIMIT' || code === 'HTTP_429'
+}
+
+/**
+ * 是否属于提供方的「每分钟 token」限流。适配器会把它归一成 RATE_LIMIT，原生错误码
+ * 只留在失败文案里，所以这里同时看原生错误码和文案里是否点名 TPM。
+ */
+export function isTpmRateLimit(failure) {
+  const code = failure?.code
+  if (typeof code === 'string' && code.toLowerCase() === 'tpm_rate_limit_exceeded') return true
+  const message = failure?.message
+  if (typeof message !== 'string' || message.length === 0) return false
+  return /tpm_rate_limit_exceeded/i.test(message)
+    || /rate[\s_-]*limit[^\n]{0,60}(?:\btpm\b|tokens?\s+per\s+minute)/i.test(message)
+    || /\btpm\b[^\n]{0,40}(?:rate[\s_-]*limit|exceed)/i.test(message)
 }
 
 /** 提供方要求的重试等待时间（毫秒）；没有或非法时返回 0。 */
@@ -607,6 +627,8 @@ export function apply(ctx, rawConfig) {
   })
   /** 备选选择策略（每次现场读取，非法值回落到智能选择）。 */
   const strategy = () => (live(config.strategy) === 'order' ? 'order' : 'smart')
+  /** TPM 限流是否跳过内置重试直接切换（每次现场读取）。 */
+  const skipRetryOnTpm = () => live(config.skipRetryOnTpm) !== false
   const log = ctx.logger
   let disposed = false
   /** 原地等待用的定时器；插件释放时一并清掉。 */
@@ -878,8 +900,8 @@ export function apply(ctx, rawConfig) {
     return totals
   }
 
-  /** 选出下一个备选：过滤掉已尝试 / 不可用 / 不允许的路由后按打分排序，返回首项。 */
-  const pickNext = (agent, chain) => {
+  /** 过滤掉已尝试 / 不可用 / 不允许的路由，再按策略排序；空数组表示没有候选。 */
+  const rankOptions = (agent, chain) => {
     const allowed = allowedRoutesFor(agent)
     const candidates = []
     fallbacks().forEach((fallback, index) => {
@@ -889,7 +911,7 @@ export function apply(ctx, rawConfig) {
         && !allowed.some((route) => route.provider === fallback.provider && route.model === fallback.model)) return
       candidates.push({ fallback, index })
     })
-    if (candidates.length === 0) return undefined
+    if (candidates.length === 0) return []
     const now = Date.now()
     return rankCandidates(candidates, {
       strategy: strategy(),
@@ -899,8 +921,10 @@ export function apply(ctx, rawConfig) {
       speed,
       recentTokens: recentTokens(now),
       now,
-    })[0]
+    })
   }
+  /** 选出下一个备选：排序后的首项，没有候选时为 undefined。 */
+  const pickNext = (agent, chain) => rankOptions(agent, chain)[0]
 
   /** 选路依据的可读文本：顺序策略直接写“配置顺序”，冷却信息照常附上。 */
   const whyPicked = (next) => {
@@ -965,38 +989,94 @@ export function apply(ctx, rawConfig) {
     log.warn(`[模型智能切换] ${agent.id} 的备选模型都已选不上，保留原始错误。`)
   }
 
+  /** 一条新的切换链：当前失败路由记为已尝试，原模型留作成功后的切回目标。 */
+  const newChain = (agent, failed, failureCode) => ({
+    primary: agent.model.current() ?? failed,
+    tried: new Set([routeOf(failed)]),
+    failedProviders: new Set([failed.provider]),
+    selected: new Set(),
+    failedRoute: failed,
+    failureCode,
+    next: undefined,
+    succeeded: false,
+    exhausted: false,
+    waits: 0,
+    heldForCooldown: false,
+  })
+
+  /**
+   * 这次失败能否由本插件切换：能切换返回 undefined，否则返回不切换的原因。
+   * `agent/error` 与 TPM 限流的重试否决共用同一套判断，保证否决之后一定切得出去。
+   */
+  const blockReason = (agent, failure) => {
+    if (failure === undefined || !shouldSwitch(codes(), failure.code)) return '不在触发失败码内'
+    if (!flags().includeSubagents && isSubagent(agent)) return '子代理默认不切换'
+    if (fallbacks().length === 0) return '没有备选模型'
+    if (!isSessionEnabled(agent)) return '会话已关闭智能切换'
+    return undefined
+  }
+
+  /**
+   * TPM 限流时跳过内置的同模型重试，让失败立刻到达 `agent/error`，由本插件马上换提供方。
+   *
+   * `agent/request-error` 是洋葱式瀑布流：最外层的监听器不调用 `next()` 就能否决其后的整条链路，
+   * 包括内置 llm-retry 的同模型退避重试。这里用 prepend=true 排到最外层，并且只在
+   * “确实是 TPM 限流，而且马上就能切到另一个提供方”时否决；其余情况一律 `next()` 原样交还。
+   */
+  ctx.on('agent/request-error', function (payload, next) {
+    const veto = () => {
+      const failure = payload?.failure
+      if (!skipRetryOnTpm() || !isTpmRateLimit(failure)) return false
+      const agent = payload?.agent ?? (this !== null && typeof this === 'object' ? this : undefined)
+      if (agent === undefined || agent === null) return false
+      if (blockReason(agent, failure) !== undefined) return false
+      const failed = failedRoute(agent)
+      const previous = chains.get(agent)
+      // 按 agent/error 将要用的状态预判一次：当前路由记为已尝试
+      const chain = previous === undefined
+        ? newChain(agent, failed, failure.code)
+        : {
+          ...previous,
+          tried: new Set([...previous.tried, routeOf(failed)]),
+          failedRoute: failed,
+          failureCode: failure.code,
+        }
+      // 只有确实能离开这个提供方才否决：备选都在同一提供方时，留在原模型等内置重试更划算
+      const leaves = rankOptions(agent, chain)
+        .some((entry) => !entry.cooling && entry.fallback.provider !== failed.provider)
+      if (!leaves) return false
+      log.info(
+        `[模型智能切换] ${routeOf(failed)} 触发 TPM 限流（${failure.code}），`
+        + '跳过内置的同模型重试，直接切换备选模型。',
+      )
+      return true
+    }
+    let vetoed = false
+    try {
+      vetoed = veto()
+    } catch (cause) {
+      log.warn(`[模型智能切换] 判断是否跳过内置重试失败：${String(cause)}`)
+    }
+    // 不返回 retry 动作（即 undefined）就是让这一步直接以失败收场；否则交还给内置重试
+    return vetoed ? undefined : next()
+  }, true)
+
   ctx.on('agent/error', ({ agent, error }) => {
     agents.set(agent.session, agent)
     const failure = failureOf(error)
-    const enabled = flags()
-    if (failure === undefined || !shouldSwitch(codes(), failure.code)) return
-    if (!enabled.includeSubagents && isSubagent(agent)) return
-    if (fallbacks().length === 0) return
-    // 会话级开关：该对话（含其子代理树）被显式关闭时不切换
-    if (!isSessionEnabled(agent)) {
+    const reason = blockReason(agent, failure)
+    if (reason === '会话已关闭智能切换') {
+      // 会话级开关：该对话（含其子代理树）被显式关闭时不切换
       log.info(`[模型智能切换] 会话 ${agent.session.id} 已关闭智能切换，保留原始错误。`)
-      return
     }
+    if (reason !== undefined) return
 
     const failed = failedRoute(agent)
     const now = Date.now()
     const limits = policy()
     let chain = chains.get(agent)
     if (chain === undefined) {
-      const primary = agent.model.current()
-      chain = {
-        primary: primary ?? failed,
-        tried: new Set([routeOf(failed)]),
-        failedProviders: new Set([failed.provider]),
-        selected: new Set(),
-        failedRoute: failed,
-        failureCode: failure.code,
-        next: undefined,
-        succeeded: false,
-        exhausted: false,
-        waits: 0,
-        heldForCooldown: false,
-      }
+      chain = newChain(agent, failed, failure.code)
       chains.set(agent, chain)
     } else {
       chain.tried.add(routeOf(failed))
@@ -1016,9 +1096,11 @@ export function apply(ctx, rawConfig) {
       log.info(`[模型智能切换] 提供方 ${failed.provider} 进入冷却 ${Math.ceil(cooldownMs / 1000)}s（${failure.code}）。`)
     }
 
-    // 短暂限流：先原地等待再重试同一模型（仅当当前选中的就是刚失败的那个路由）
+    // 短暂限流：先原地等待再重试同一模型（仅当当前选中的就是刚失败的那个路由）。
+    // TPM 限流例外：每分钟的 token 配额已经用完，等一小会儿基本没用，直接切到其它提供方。
     const retryAfter = retryAfterOf(failure)
-    if (isRateLimitCode(failure.code) && retryAfter > 0 && retryAfter <= limits.shortRetryAfterMs
+    const tpmDirect = skipRetryOnTpm() && isTpmRateLimit(failure)
+    if (isRateLimitCode(failure.code) && !tpmDirect && retryAfter > 0 && retryAfter <= limits.shortRetryAfterMs
       && chain.waits < limits.maxWaitRetries && sameRoute(agent.model.current(), failed)) {
       chain.waits += 1
       const current = agent.model.current()

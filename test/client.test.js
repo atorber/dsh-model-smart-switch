@@ -102,7 +102,7 @@ test('row normalization, writing and op planning', async () => {
   assert.deepEqual(internals.toWritable([{ provider: 'p', model: 'm', reasoningEffort: 'high' }]),
     [{ provider: 'p', model: 'm', reasoningEffort: 'high' }])
 
-  const base = { rows: [{ provider: 'qianfan', model: 'm', reasoningEffort: '' }], mode: 'rate-limit', strategy: 'smart', resetOnSuccess: true, includeSubagents: false }
+  const base = { rows: [{ provider: 'qianfan', model: 'm', reasoningEffort: '' }], mode: 'rate-limit', strategy: 'smart', skipRetryOnTpm: true, resetOnSuccess: true, includeSubagents: false }
   assert.deepEqual(internals.planOps(base, base), [])
   assert.deepEqual(
     internals.planOps({ ...base, rows: [{ provider: 'qianfan02', model: 'm', reasoningEffort: '' }] }, base),
@@ -117,6 +117,10 @@ test('row normalization, writing and op planning', async () => {
     [{ op: 'set', path: ['strategy'], value: 'order' }],
   )
   assert.deepEqual(
+    internals.planOps({ ...base, skipRetryOnTpm: false }, base),
+    [{ op: 'set', path: ['skipRetryOnTpm'], value: false }],
+  )
+  assert.deepEqual(
     internals.planOps({ ...base, resetOnSuccess: false, includeSubagents: true }, base),
     [
       { op: 'set', path: ['resetOnSuccess'], value: false },
@@ -125,9 +129,10 @@ test('row normalization, writing and op planning', async () => {
   )
 
   assert.deepEqual(internals.restoreOps(undefined), [])
-  assert.deepEqual(internals.restoreOps({ fallbacks: [], strategy: 'order', includeSubagents: true }), [
+  assert.deepEqual(internals.restoreOps({ fallbacks: [], strategy: 'order', skipRetryOnTpm: true, includeSubagents: true }), [
     { op: 'unset', path: ['fallbacks'] },
     { op: 'unset', path: ['strategy'] },
+    { op: 'unset', path: ['skipRetryOnTpm'] },
     { op: 'unset', path: ['includeSubagents'] },
   ])
 })
@@ -213,6 +218,7 @@ test('snapshot baseline tolerates missing values', async () => {
     rows: [],
     mode: 'rate-limit',
     strategy: 'smart',
+    skipRetryOnTpm: true,
     resetOnSuccess: true,
     includeSubagents: false,
   })
@@ -220,10 +226,12 @@ test('snapshot baseline tolerates missing values', async () => {
     rows: [{ provider: 'p', model: 'm', reasoningEffort: '' }],
     mode: 'rate-limit',
     strategy: 'smart',
+    skipRetryOnTpm: true,
     resetOnSuccess: false,
     includeSubagents: false,
   })
   assert.equal(internals.baseOf({ value: { mode: 'all' } }).mode, 'all')
+  assert.equal(internals.baseOf({ value: { skipRetryOnTpm: false } }).skipRetryOnTpm, false)
   assert.equal(internals.baseOf({ value: { strategy: 'order' } }).strategy, 'order')
   assert.equal(internals.baseOf({ value: { strategy: 'whatever' } }).strategy, 'smart', 'unknown values fall back to smart')
 })

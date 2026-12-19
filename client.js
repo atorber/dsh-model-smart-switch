@@ -81,6 +81,8 @@ window.__ModuleLoader__.load({
       includeSubagentsHint: '开启后，子代理（subagent）的模型失败也会走备选列表。',
       rateLimitOnly: '只在限流 / 服务不可用时切换',
       rateLimitOnlyHint: '开启时，凭据失效、模型不存在、上下文超限等失败直接报错，不换模型；关闭后任何失败码都会尝试备选。',
+      skipRetryOnTpm: 'TPM 限流时不重试，直接切换',
+      skipRetryOnTpmHint: '开启时，识别到提供方的每分钟 token 限流（tpm_rate_limit_exceeded）就跳过内置的同模型重试，只要备选里有其它提供方的模型就直接切过去；关闭后仍按内置重试等待。',
       strategy: '备选选择策略',
       strategyOrder: '按顺序',
       strategySmart: '智能选择',
@@ -158,6 +160,8 @@ window.__ModuleLoader__.load({
       includeSubagentsHint: 'When on, failed subagent requests walk the same fallback list.',
       rateLimitOnly: 'Only switch on rate limits and outages',
       rateLimitOnlyHint: 'When on, credential, missing-model and context-limit failures surface as errors instead of switching; when off, any failure code tries a fallback.',
+      skipRetryOnTpm: 'On TPM rate limits, switch instead of retrying',
+      skipRetryOnTpmHint: 'When on, a provider TPM rate limit (tpm_rate_limit_exceeded) skips the built-in same-model retry and switches as soon as a fallback on another provider is available; when off, the built-in retry still waits it out.',
       strategy: 'Fallback selection strategy',
       strategyOrder: 'In order',
       strategySmart: 'Smart',
@@ -264,6 +268,9 @@ window.__ModuleLoader__.load({
       if (current.strategy !== base.strategy) {
         ops.push({ op: 'set', path: ['strategy'], value: current.strategy })
       }
+      if (current.skipRetryOnTpm !== base.skipRetryOnTpm) {
+        ops.push({ op: 'set', path: ['skipRetryOnTpm'], value: current.skipRetryOnTpm })
+      }
       if (current.resetOnSuccess !== base.resetOnSuccess) {
         ops.push({ op: 'set', path: ['resetOnSuccess'], value: current.resetOnSuccess })
       }
@@ -277,7 +284,7 @@ window.__ModuleLoader__.load({
     function restoreOps(user) {
       const source = user !== null && typeof user === 'object' ? user : {}
       const ops = []
-      for (const field of ['fallbacks', 'mode', 'strategy', 'resetOnSuccess', 'includeSubagents']) {
+      for (const field of ['fallbacks', 'mode', 'strategy', 'skipRetryOnTpm', 'resetOnSuccess', 'includeSubagents']) {
         if (Object.prototype.hasOwnProperty.call(source, field)) ops.push({ op: 'unset', path: [field] })
       }
       return ops
@@ -290,6 +297,7 @@ window.__ModuleLoader__.load({
         rows: readList(value),
         mode: value.mode === 'all' ? 'all' : 'rate-limit',
         strategy: value.strategy === 'order' ? 'order' : 'smart',
+        skipRetryOnTpm: value.skipRetryOnTpm !== false,
         resetOnSuccess: value.resetOnSuccess === false ? false : true,
         includeSubagents: value.includeSubagents === true,
       }
@@ -976,6 +984,13 @@ window.__ModuleLoader__.load({
             checked: current.mode !== 'all',
             disabled: !editable,
             onChange: (checked) => edit((state) => ({ ...state, mode: checked ? 'rate-limit' : 'all' })),
+          }),
+          h(Toggle, {
+            label: t('skipRetryOnTpm'),
+            hint: t('skipRetryOnTpmHint'),
+            checked: current.skipRetryOnTpm,
+            disabled: !editable,
+            onChange: (checked) => edit((state) => ({ ...state, skipRetryOnTpm: checked })),
           }),
           h(Toggle, {
             label: t('resetOnSuccess'),
