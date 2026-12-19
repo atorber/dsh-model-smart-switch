@@ -236,6 +236,107 @@ test('snapshot baseline tolerates missing values', async () => {
   assert.equal(internals.baseOf({ value: { strategy: 'whatever' } }).strategy, 'smart', 'unknown values fall back to smart')
 })
 
+test('batch add: candidates, search, grouping and appending', async () => {
+  const { module } = await loadClient()
+  const { batchCandidates, filterBatchCandidates, batchGroups, appendBatchRows, modelGroups, encodeRoute, BatchAddPicker } = module.internals
+  assert.equal(typeof BatchAddPicker, 'function')
+
+  const catalog = [
+    { id: 'qianfan', name: '千帆', models: [{ id: 'm1', name: '模型一' }, { id: 'm2' }] },
+    { id: 'tc', name: 'tc', models: [{ id: 'deepseek' }] },
+  ]
+  const groups = modelGroups(catalog)
+  const rows = [{ provider: 'qianfan', model: 'm1', reasoningEffort: '' }, { provider: '', model: '' }]
+  const all = batchCandidates(groups, rows)
+  assert.deepEqual(all.map((item) => [item.provider, item.model, item.added, item.group]), [
+    ['qianfan', 'm1', true, '千帆'],
+    ['qianfan', 'm2', false, '千帆'],
+    ['tc', 'deepseek', false, 'tc'],
+  ])
+
+  // 搜索：匹配显示名、提供方 ID，大小写不敏感；空搜索词不过滤
+  assert.deepEqual(filterBatchCandidates(all, ' 模型 ').map((item) => item.model), ['m1'])
+  assert.deepEqual(filterBatchCandidates(all, 'TC').map((item) => item.model), ['deepseek'])
+  assert.equal(filterBatchCandidates(all, '   '), all)
+  assert.deepEqual(filterBatchCandidates(all, 'zzz'), [])
+
+  // 分组保持目录顺序
+  assert.deepEqual(batchGroups(all).map((group) => [group.label, group.items.length]), [['千帆', 2], ['tc', 1]])
+  assert.deepEqual(batchGroups([]), [])
+
+  // 追加：按勾选顺序排到末尾，跳过已有路由与重复项，推理强度留空
+  const base = [{ provider: 'qianfan', model: 'm1', reasoningEffort: 'high' }]
+  const next = appendBatchRows(base, [
+    encodeRoute('tc', 'deepseek'),
+    encodeRoute('qianfan', 'm2'),
+    encodeRoute('qianfan', 'm1'),
+    encodeRoute('qianfan', 'm2'),
+  ])
+  assert.deepEqual(next, [
+    { provider: 'qianfan', model: 'm1', reasoningEffort: 'high' },
+    { provider: 'tc', model: 'deepseek', reasoningEffort: '' },
+    { provider: 'qianfan', model: 'm2', reasoningEffort: '' },
+  ])
+  assert.deepEqual(base, [{ provider: 'qianfan', model: 'm1', reasoningEffort: 'high' }], 'the input array is never mutated')
+
+  // 全部已存在或为空：返回同一个数组，调用方据此判定“没有变化”
+  assert.equal(appendBatchRows(base, [encodeRoute('qianfan', 'm1'), '', encodeRoute('', 'x')]), base)
+  assert.equal(appendBatchRows(base, undefined), base)
+  assert.deepEqual(appendBatchRows([], []), [])
+})
+
+test('batch picker renders one checkbox per provider group and per model, marking routes already in the list', async () => {
+  const { spec } = await loadClient()
+  // 极简 hook 运行时：只支持同步渲染一次，用来走通组件的渲染路径
+  const states = []
+  let cursor = 0
+  const hookReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: (initial) => {
+      const at = cursor++
+      if (!(at in states)) states[at] = typeof initial === 'function' ? initial() : initial
+      return [states[at], () => {}]
+    },
+    useMemo: (factory) => factory(),
+  }
+  const module = spec.factory((id) => {
+    assert.equal(id, 'react')
+    return hookReact
+  })
+  const catalog = [
+    { id: 'qianfan', name: '千帆', models: [{ id: 'm1', name: '模型一' }, { id: 'm2' }] },
+    { id: 'tc', name: 'tc', models: [{ id: 'deepseek' }] },
+  ]
+  const tree = module.internals.BatchAddPicker({
+    modelGroupList: module.internals.modelGroups(catalog),
+    rows: [{ provider: 'qianfan', model: 'm1', reasoningEffort: '' }],
+    t: (key) => (key === 'batchSelected' ? '已选 {count} 个' : key),
+    onAdd: () => {},
+    onClose: () => {},
+  })
+  const flatten = (node, out = []) => {
+    if (Array.isArray(node)) {
+      for (const item of node) flatten(item, out)
+    } else if (node !== null && typeof node === 'object') {
+      out.push(node)
+      for (const child of node.children ?? []) flatten(child, out)
+    }
+    return out
+  }
+  const nodes = flatten(tree)
+  const checkboxes = nodes.filter((node) => node.type === 'input' && node.props.type === 'checkbox')
+  assert.equal(checkboxes.length, 5, 'two provider groups plus three models')
+  // 已在列表里的 m1：显示为已勾选且不可改
+  const taken = checkboxes.find((node) => node.props.disabled === true)
+  assert.equal(taken.props.checked, true)
+  assert.ok(nodes.some((node) => node.type === 'span' && node.children[0] === '（batchAlreadyAdded）'))
+  // 还没勾选任何项：计数为 0，添加按钮不可用
+  assert.ok(nodes.some((node) => node.type === 'span' && node.children[0] === '已选 0 个'))
+  const addButton = nodes.find((node) => node.type === 'button' && node.children[0] === 'batchAddSelected')
+  assert.equal(addButton.props.disabled, true)
+  assert.equal(typeof nodes.find((node) => node.type === 'button' && node.children[0] === 'batchCancel').props.onClick, 'function')
+})
+
 test('form accessors stay bound to their instance', async () => {
   const { module } = await loadClient()
   // 还原真实实现：getSnapshot/subscribe 是类方法，脱离实例调用会读 this.store 抛错

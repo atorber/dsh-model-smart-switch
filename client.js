@@ -61,6 +61,16 @@ window.__ModuleLoader__.load({
       catalogLoading: '正在读取模型目录…',
       missingOption: '（当前目录中不存在）',
       add: '新增备选模型',
+      batchAdd: '批量添加',
+      batchAddHint: '从模型目录一次勾选多个模型，追加到备选列表末尾。',
+      batchSearch: '搜索提供方或模型…',
+      batchSelectVisible: '全选当前结果',
+      batchClear: '清空',
+      batchSelected: '已选 {count} 个',
+      batchAddSelected: '添加所选',
+      batchCancel: '取消',
+      batchAlreadyAdded: '已在列表中',
+      batchEmpty: '没有匹配的模型。',
       remove: '删除',
       moveUp: '上移',
       moveDown: '下移',
@@ -140,6 +150,16 @@ window.__ModuleLoader__.load({
       catalogLoading: 'Loading model catalog…',
       missingOption: ' (not in the current catalog)',
       add: 'Add fallback model',
+      batchAdd: 'Add in bulk',
+      batchAddHint: 'Pick several models from the catalog at once and append them to the end of the list.',
+      batchSearch: 'Search providers or models…',
+      batchSelectVisible: 'Select all shown',
+      batchClear: 'Clear',
+      batchSelected: '{count} selected',
+      batchAddSelected: 'Add selected',
+      batchCancel: 'Cancel',
+      batchAlreadyAdded: 'already in the list',
+      batchEmpty: 'No models match.',
       remove: 'Remove',
       moveUp: 'Move up',
       moveDown: 'Move down',
@@ -425,6 +445,38 @@ window.__ModuleLoader__.load({
       toggleRow: { display: 'flex', flexDirection: 'column', gap: '4px' },
       /** 策略下拉 + 说明：限宽，避免下拉框在宽卡片里拉得过宽。 */
       strategyRow: { display: 'flex', flexDirection: 'column', gap: '6px', maxWidth: '340px' },
+      /** 批量添加面板：搜索 + 按提供方分组的勾选清单 + 底部操作。 */
+      batchPanel: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '12px',
+        padding: '14px 16px',
+        border: '1px solid var(--dsw-alias-border-l3)',
+        borderRadius: 'var(--dsw-radius-lg)',
+        background: 'var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-module-platform))',
+      },
+      batchToolbar: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
+      batchSearch: { flex: '1 1 220px', minWidth: 0 },
+      batchList: { maxHeight: '260px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '1px' },
+      batchGroup: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+        padding: '6px 0 3px',
+        fontSize: '12px',
+        fontWeight: 600,
+        color: 'var(--dsw-alias-label-secondary)',
+      },
+      batchItem: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+        padding: '3px 0 3px 20px',
+        fontSize: '13px',
+        color: 'var(--dsw-alias-label-primary)',
+      },
+      batchItemAdded: { color: 'var(--dsw-alias-label-tertiary)' },
+      batchFooter: { display: 'flex', alignItems: 'center', gap: '10px' },
       toggle: { display: 'flex', gap: '8px', alignItems: 'center', fontSize: '13px', color: 'var(--dsw-alias-label-primary)' },
       empty: {
         padding: '18px',
@@ -783,6 +835,101 @@ window.__ModuleLoader__.load({
       return h(FallbackEditor, props)
     }
 
+    /**
+     * 批量添加：从模型目录里一次勾选多个模型，追加到备选列表末尾。
+     * 列表里已有的模型标为「已在列表中」且不可再选；支持搜索与按提供方整组勾选。
+     * 搜索只过滤显示，已勾选的项不会因为搜不到而丢失。
+     */
+    function BatchAddPicker(props) {
+      const { modelGroupList, rows, t, onAdd, onClose } = props
+      const [query, setQuery] = React.useState('')
+      const [picked, setPicked] = React.useState(() => new Set())
+      const all = React.useMemo(() => batchCandidates(modelGroupList, rows), [modelGroupList, rows])
+      const items = React.useMemo(() => filterBatchCandidates(all, query), [all, query])
+      const groups = React.useMemo(() => batchGroups(items), [items])
+      const shownSelectable = items.filter((item) => !item.added)
+      // 实际会添加的项：已勾选且不在列表里（搜索过滤掉但已勾选的也算）
+      const chosen = all.filter((item) => !item.added && picked.has(item.value))
+
+      const selectShown = () => setPicked((previous) => new Set([...previous, ...shownSelectable.map((item) => item.value)]))
+      const clearPicked = () => setPicked(new Set())
+      const toggleGroup = (selectable, checked) => setPicked((previous) => {
+        const next = new Set(previous)
+        for (const item of selectable) {
+          if (checked) next.add(item.value)
+          else next.delete(item.value)
+        }
+        return next
+      })
+      const toggleOne = (item, checked) => setPicked((previous) => {
+        const next = new Set(previous)
+        if (checked) next.add(item.value)
+        else next.delete(item.value)
+        return next
+      })
+
+      return h('div', { style: S.batchPanel },
+        h('div', { style: S.batchToolbar },
+          h('div', { style: S.batchSearch },
+            h(TextField, {
+              hideLabel: true,
+              label: t('batchSearch'),
+              value: query,
+              placeholder: t('batchSearch'),
+              onChange: setQuery,
+            })),
+          h('button', {
+            type: 'button',
+            style: S.button,
+            disabled: shownSelectable.length === 0,
+            onClick: selectShown,
+          }, t('batchSelectVisible')),
+          h('button', {
+            type: 'button',
+            style: S.button,
+            disabled: picked.size === 0,
+            onClick: clearPicked,
+          }, t('batchClear'))),
+        items.length === 0
+          ? h('div', { style: S.hint }, t('batchEmpty'))
+          : h('div', { style: S.batchList },
+            ...groups.map((group) => {
+              const selectable = group.items.filter((item) => !item.added)
+              const whole = selectable.length > 0 && selectable.every((item) => picked.has(item.value))
+              return [
+                h('label', { key: `group:${group.provider}`, style: S.batchGroup },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: whole,
+                    disabled: selectable.length === 0,
+                    onChange: () => toggleGroup(selectable, !whole),
+                  }),
+                  group.label),
+                ...group.items.map((item) => h('label', {
+                  key: item.value,
+                  style: item.added ? { ...S.batchItem, ...S.batchItemAdded } : S.batchItem,
+                },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: item.added || picked.has(item.value),
+                    disabled: item.added,
+                    onChange: (event) => toggleOne(item, event.target.checked),
+                  }),
+                  item.label,
+                  item.added ? h('span', { style: S.hint }, `（${t('batchAlreadyAdded')}）`) : null)),
+              ]
+            })),
+        h('div', { style: S.batchFooter },
+          h('span', { style: S.status }, t('batchSelected').replace('{count}', String(chosen.length))),
+          h('button', {
+            type: 'button',
+            disabled: chosen.length === 0,
+            style: chosen.length > 0 ? S.buttonPrimary : { ...S.buttonPrimary, ...S.buttonDisabled },
+            onClick: () => onAdd([...picked]),
+          }, t('batchAddSelected')),
+          h('button', { type: 'button', style: S.button, onClick: onClose }, t('batchCancel'))))
+    }
+
     function FallbackEditor(props) {
       const { form, t } = props
       const snapshot = useFormSnapshot(form)
@@ -790,6 +937,8 @@ window.__ModuleLoader__.load({
       const [phase, setPhase] = React.useState('idle')
       // 拖动排序：记录「正在拖第几行」与「指针当前悬停在第几行」
       const [drag, setDrag] = React.useState(null)
+      // 批量添加面板是否展开
+      const [batchOpen, setBatchOpen] = React.useState(false)
       const usage = useUsage()
       const usageData = usage.data
       const models = useModels()
@@ -963,7 +1112,27 @@ window.__ModuleLoader__.load({
               ...state,
               rows: [...state.rows, { provider: '', model: '', reasoningEffort: '' }],
             })),
-          }, t('add'))),
+          }, t('add')),
+          h('button', {
+            type: 'button',
+            'aria-expanded': batchOpen,
+            disabled: !editable || !catalog.ready,
+            title: catalog.ready ? t('batchAddHint') : t('catalogUnavailable'),
+            style: editable && catalog.ready ? S.button : { ...S.button, ...S.buttonDisabled },
+            onClick: () => setBatchOpen((open) => !open),
+          }, t('batchAdd'))),
+        batchOpen && editable && catalog.ready
+          ? h(BatchAddPicker, {
+            modelGroupList: catalog.modelGroups,
+            rows: current.rows,
+            t,
+            onAdd: (picks) => {
+              edit((state) => ({ ...state, rows: appendBatchRows(state.rows, picks) }))
+              setBatchOpen(false)
+            },
+            onClose: () => setBatchOpen(false),
+          })
+          : null,
         h('div', { style: S.card },
           h('div', { style: S.strategyRow },
             h(SelectField, {
@@ -1133,6 +1302,77 @@ window.__ModuleLoader__.load({
           }
         })
         .filter((group) => group.options.length > 0)
+    }
+
+    /**
+     * 批量添加的候选清单：目录里的全部模型，保持目录顺序。
+     * 备选列表里已有的路由标记为已添加（不可再选）。
+     */
+    function batchCandidates(modelGroupList, rows) {
+      const present = new Set(
+        (Array.isArray(rows) ? rows : [])
+          .map((row) => encodeRoute(row?.provider, row?.model))
+          .filter((value) => value !== '')
+      )
+      const out = []
+      for (const group of Array.isArray(modelGroupList) ? modelGroupList : []) {
+        for (const option of Array.isArray(group?.options) ? group.options : []) {
+          const route = decodeRoute(option.value)
+          if (route.provider === '' || route.model === '') continue
+          out.push({
+            value: option.value,
+            label: option.label,
+            group: group.label,
+            provider: route.provider,
+            model: route.model,
+            added: present.has(option.value),
+          })
+        }
+      }
+      return out
+    }
+
+    /** 按搜索词过滤候选（不区分大小写，匹配显示名、提供方 ID 与模型 ID）；空搜索词原样返回。 */
+    function filterBatchCandidates(candidates, query) {
+      const needle = String(query ?? '').trim().toLowerCase()
+      if (needle === '') return candidates
+      return candidates.filter((item) => `${item.label} ${item.provider} ${item.model}`.toLowerCase().includes(needle))
+    }
+
+    /** 候选按提供方分组，保持原顺序。 */
+    function batchGroups(candidates) {
+      const groups = []
+      const byProvider = new Map()
+      for (const item of Array.isArray(candidates) ? candidates : []) {
+        let group = byProvider.get(item.provider)
+        if (group === undefined) {
+          group = { provider: item.provider, label: item.group, items: [] }
+          byProvider.set(item.provider, group)
+          groups.push(group)
+        }
+        group.items.push(item)
+      }
+      return groups
+    }
+
+    /**
+     * 把批量选中的路由追加到列表末尾：跳过列表里已有的路由与重复项，推理强度留空（适配器默认）。
+     * 没有可追加的返回原数组（同一引用）。
+     */
+    function appendBatchRows(rows, picks) {
+      const present = new Set(
+        (Array.isArray(rows) ? rows : []).map((row) => encodeRoute(row?.provider, row?.model))
+      )
+      const additions = []
+      for (const pick of Array.isArray(picks) ? picks : []) {
+        const route = decodeRoute(pick)
+        if (route.provider === '' || route.model === '') continue
+        const key = encodeRoute(route.provider, route.model)
+        if (present.has(key)) continue
+        present.add(key)
+        additions.push({ provider: route.provider, model: route.model, reasoningEffort: '' })
+      }
+      return additions.length === 0 ? rows : [...rows, ...additions]
     }
 
     /** 目录 → 某个模型声明的推理强度选项；空字符串代表「适配器默认」。 */
@@ -1600,6 +1840,7 @@ window.__ModuleLoader__.load({
         modelColor, modelBuckets, stackedBars, indexByRoute, formatRate, formatAge, SPEED_STALE_MS,
         modelGroups, encodeRoute, decodeRoute, routeLabel, effortOptions,
         FallbackRowView,
+        batchCandidates, filterBatchCandidates, batchGroups, appendBatchRows, BatchAddPicker,
       },
     }
   },
