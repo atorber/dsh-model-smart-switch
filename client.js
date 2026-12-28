@@ -326,7 +326,7 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------- 样式
 
     const S = {
-      page: { display: 'flex', flexDirection: 'column', gap: '18px', maxWidth: '760px' },
+      page: { display: 'flex', flexDirection: 'column', gap: '18px', minWidth: 0 },
       heading: { display: 'flex', flexDirection: 'column', gap: '6px' },
       title: { fontSize: '18px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
       intro: { fontSize: '13px', lineHeight: '1.6', color: 'var(--dsw-alias-label-secondary)' },
@@ -487,13 +487,17 @@ window.__ModuleLoader__.load({
         borderRadius: 'var(--dsw-radius-md)',
       },
       panel: {
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '18px',
         height: '100%',
         overflowY: 'auto',
-        padding: '24px 28px 32px',
+        padding: '24px clamp(16px, 3vw, 36px) 40px',
         boxSizing: 'border-box',
+      },
+      panelContent: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '20px',
+        maxWidth: '1040px',
+        margin: '0 auto',
       },
       stats: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '10px' },
       statLabel: { fontSize: '12px', color: 'var(--dsw-alias-label-tertiary)' },
@@ -1692,8 +1696,9 @@ window.__ModuleLoader__.load({
     /** 左侧主面板：备选模型编辑表单 + 最近一分钟调用量。 */
     function SmartSwitchPanel(props) {
       return h('div', { style: S.panel },
-        h(FallbackSection, props),
-        h(UsageSection, { t: props.t }))
+        h('div', { style: S.panelContent },
+          h(FallbackSection, props),
+          h(UsageSection, { t: props.t })))
     }
 
     /** 导航里的小图标：上下交换的箭头。 */
